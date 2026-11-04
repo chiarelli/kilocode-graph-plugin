@@ -5,15 +5,19 @@
  * real: o id que o plugin injeta é **utilizável** pelas tools, e o conteúdo
  * volta do outro lado.
  *
- *   1. `recall` real → bloco injetado tem `[id=<uuid 36>]` e `[ep=<uuid 36>]`
- *      (aceita `+N` — o grafo local devolve fatos com 2 episódios).
+ *   1. `recall` real → bloco injetado tem `[id=<uuid 36>]` e um `[ep=<uuid 36>]`
+ *      por episódio do fato (todos os episódios; sem `+N`).
  *   2. esse `[ep=…]` → `POST /v1/memory/episodes` (`uuids: []`) resolve com
  *      `content` não vazio. **Contraprova:** o `[id=…]` do FATO em `uuids`
  *      devolve `resolved: 0` — a chave do episódio é o uuid do episódio.
  *   3. `code_search` real → bloco tem `[id=<uuid 36>]`; esse uuid →
  *      `POST /v1/code/neighbors` responde 200.
- *   4. `system.transform` real → cita as tools de memória e NÃO as de código
- *      quando `code_index.enabled=false`.
+ *   4. `system.transform` real → cita as QUATRO tools de memória (incl.
+ *      `memory_episode_facts`) e NÃO as de código quando
+ *      `code_index.enabled=false`.
+ *   5. E9-S5: um fato multi-episódio do bloco resolve **cada** `[ep=…]` em
+ *      `memory_episodes` (`resolved ≥ 1`) e `memory_episode_facts`
+ *      (`total_facts > 0`); sem fato multi-episódio, o teste é **skip**.
  *
  * Tokens por suíte (RUNBOOK-E2E): memória `E2E_TOKEN`, código `E2E_CODE_TOKEN`.
  * Cada bloco só roda com o seu token; o resto do arquivo não inventa credencial.
@@ -241,9 +245,16 @@ test("e2e: system.transform cita memória e omite código com code_index desliga
     assert.equal(out.system.length, 2);
     assert.equal(out.system[0], "prompt do host");
     const text = out.system[1]!;
-    assert.ok(text.includes("memory_neighbors"));
-    assert.ok(text.includes("memory_episodes"));
-    assert.ok(text.includes("memory_neighbors"));
+    // As QUATRO tools de memória (E9-S1 acrescentou `memory_episode_facts`). As
+    // duas de código são o outro modo, provado no unit de instrução.
+    for (const tool of [
+      "recall",
+      "memory_neighbors",
+      "memory_episodes",
+      "memory_episode_facts",
+    ]) {
+      assert.ok(text.includes(tool), `instrução não cita ${tool}`);
+    }
     assert.ok(!text.includes("code_search"));
     assert.ok(!text.includes("code_neighbors"));
     assert.ok(!text.includes("code_sync"));
@@ -286,5 +297,111 @@ test("e2e: recall do client traz uuid e episodes (contrato v1.1.0)", {
   );
   for (const episode of withIds[0]!.episodes!) {
     assert.ok(isValidUuid(episode), `episode fora da forma canônica: ${episode}`);
+  }
+});
+
+// --- E9-S5: todos os episódios de um fato são expansíveis -------------------
+
+/** Tokens de marcador no FIM da linha (`… [id=…] [ep=…] [ep=…]`). */
+function trailingMarkers(line: string): Array<{ kind: "id" | "ep"; value: string }> {
+  const run = line.match(/(\s\[(?:id|ep)=[^\]]+\])+\s*$/)?.[0] ?? "";
+  return [...run.matchAll(/\[(id|ep)=([^\]]+)\]/g)].map((m) => ({
+    kind: m[1] as "id" | "ep",
+    value: m[2]!,
+  }));
+}
+
+/**
+ * E9-S5 — o `[ep=…]` do bloco é expansível: **cada** episódio de um fato
+ * multi-episódio resolve o texto (`memory_episodes`) E os fatos
+ * (`memory_episode_facts`).
+ *
+ * O fato é descoberto **dinamicamente** no próprio bloco injetado (o grafo muta:
+ * ingestão e supersessão fariam um uuid fixo flakar). Sem fato multi-episódio na
+ * amostra ⇒ **skip** com mensagem, nunca falha.
+ *
+ * Escopo: os marcadores do bloco injetado NESTE teste, não "toda memória do
+ * grafo". A contraprova é o efeito do outro lado: `resolved ≥ 1` e
+ * `total_facts > 0` — `isError:false` sozinho um uuid inexistente também dá.
+ *
+ * A asserção de "sem `+N`" é sobre a CAUDA de marcadores da linha, não sobre o
+ * bloco inteiro: o TEXTO de um fato pode citar `[ep=<uuid> +N]` (memórias deste
+ * próprio repo citam o formato antigo) e um regex no bloco todo daria falso
+ * positivo — medido na primeira execução.
+ */
+test("e2e: all episodes of a fact are expandable", {
+  skip: !E2E || !MEM_TOKEN,
+}, async (t) => {
+  const { dir, hooks } = await boot(MEM_WS, MEM_TOKEN, {
+    inject: { enabled: true, max_memories: 25, memory_max_tokens: 4000 },
+    mcp: { enabled: true },
+    code_index: { enabled: false },
+  });
+  let injected = "";
+  try {
+    const messages = [
+      {
+        info: { role: "user", id: "turno-e9s5-multi" },
+        parts: [{ type: "text", text: MEM_QUERY }],
+      },
+    ];
+    await hooks["experimental.chat.messages.transform"]({}, { messages });
+    injected = String(messages[0]?.parts[1]?.text ?? "");
+  } finally {
+    await hooks.dispose?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  assert.ok(injected, `bloco vazio para "${MEM_QUERY}"`);
+  assert.equal(injected.match(/<context /g)?.length, 1);
+  assert.equal(injected.match(/<\/context>/g)?.length, 1);
+
+  const lines = injected.split("\n").filter((l) => l.startsWith("- "));
+  const withEps = lines.map((line) => ({
+    line,
+    eps: trailingMarkers(line).filter((m) => m.kind === "ep").map((m) => m.value),
+  }));
+  const multi = withEps.find((l) => l.eps.length >= 2);
+  if (!multi) {
+    t.skip(
+      `nenhum fato multi-episódio nas ${lines.length} linhas do bloco de "${MEM_QUERY}": ` +
+        `nada a expandir (o grafo muta; uuid fixo seria flake)`,
+    );
+    return;
+  }
+
+  // Todas as linhas: todo marcador na cauda é uuid CANÔNICO (pega `+N`, que não
+  // é uuid, e qualquer lixo). Nenhum marcador pode carregar um sufixo `+N`.
+  for (const { line, eps } of withEps) {
+    for (const ep of eps) {
+      assert.ok(isValidUuid(ep), `[ep=…] fora da forma canônica em: ${line}`);
+    }
+    for (const m of trailingMarkers(line)) {
+      if (m.kind === "id") assert.ok(isValidUuid(m.value), `[id=…] malformado: ${line}`);
+    }
+  }
+
+  // E o efeito do outro lado: cada episódio do fato multi resolve as DUAS rotas.
+  for (const ep of multi.eps) {
+    const eps = await post("/v1/memory/episodes", MEM_TOKEN, {
+      workspace: MEM_WS,
+      program: PROGRAM,
+      uuids: [ep],
+    });
+    assert.equal(eps.status, 200, `memory_episodes falhou para ${ep}`);
+    assert.ok(
+      Number(eps.json.resolved) >= 1,
+      `memory_episodes não resolveu ${ep}: ${JSON.stringify(eps.json).slice(0, 200)}`,
+    );
+    const facts = await post("/v1/memory/episode-facts", MEM_TOKEN, {
+      workspace: MEM_WS,
+      program: PROGRAM,
+      uuid: ep,
+    });
+    assert.equal(facts.status, 200, `memory_episode_facts falhou para ${ep}`);
+    assert.ok(
+      Number(facts.json.total_facts) > 0,
+      `memory_episode_facts trouxe 0 fatos para ${ep}`,
+    );
   }
 });

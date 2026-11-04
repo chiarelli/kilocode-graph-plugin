@@ -195,7 +195,7 @@ Convenções válidas para todas as epics:
 - [x] **E9-S2** — Todos os episódios no `[ep=…]`: `+N` sai do código; item malformado omite só a si (P3)
 - [x] **E9-S3** — Colapso de texto idêntico na apresentação, com todos os `[id=…]` e a união dos `[ep=…]` (P4)
 - [x] **E9-S4** — Observabilidade `received`/`lines`/`dropped`; o corte por `maxMemories` é no-op **contingente** ao servidor (P5)
-- [ ] **E9-S5** — Fechamento: docs de 8 tools, `ARCHITECTURE.md` mantém não-dirigidade, pinos E2E (P6+P7)
+- [x] **E9-S5** — Fechamento: docs de 8 tools, `ARCHITECTURE.md` mantém não-dirigidade, pinos E2E (P6+P7)
 
 ---
 
@@ -473,6 +473,29 @@ redescobertas no meio do loop.
 ## Histórico de revisão
 
 > Registro append-only das decisões de escopo. Não editar entradas antigas.
+
+- **2026-11-04 — E9 fechada (S1–S5):** a instrução passou a citar só parâmetro
+  executável e a 8ª tool; o bloco emite um `[ep=…]` por episódio (sem `+N`);
+  texto idêntico colapsa numa linha com todos os ids e a união dos episódios; a
+  observabilidade publica `received`/`facts`/`lines`/`dropped`. Resultado medido:
+  - `npm test` **744 testes, 713 pass, 31 skip, 0 fail** (baseline da spec era
+    694/665/29; a S1 acrescentou testes e o delta é para cima, nunca para baixo).
+  - `grep -rnF "+N]" src/` → vazio; `grep "primeiro episódio"` → vazio;
+    `7 tools`/`Tools (7)`/`publica **7**` nos docs vivos → vazio.
+    `ARCHITECTURE.md:255-258` **mantém** a não-dirigidade (decisão 6).
+  - E2E de parâmetros da S1: **4/4** no harness de MCP (conjunto exato de 8 tools
+    bate com `tools/list` real). E2E da S5: **5 pass / 1 skip / 0 fail** — o skip
+    é o caso de CÓDIGO por falta de `E2E_CODE_TOKEN` no ambiente, não um defeito.
+  - O memtier **local** (`127.0.0.1:8400`) responde `tools/list` e
+    `memory_episode_facts`, mas `recall`/`code_search` dão **500** porque o
+    provider de embeddings configurado recusa a chave (`AuthenticationError:
+    API-key is blocked`, medido em `docker logs memtier`). Isso é credencial
+    externa, não código do plugin: o E2E foi rodado contra o memtier **remoto**
+    do `KILOCODE_GRAPH_URL`, que devolve `200` e exercita o mesmo contrato.
+  - Achado de teste corrigido: o texto de um fato deste repo cita o formato
+    antigo (`[ep=<uuid> +N]`) literalmente, então um regex de `+N` no bloco
+    inteiro dava falso positivo. A asserção passou a olhar só a CAUDA de
+    marcadores da linha (onde o marcador de verdade mora).
 
 - **2026-11-04 — E9 especada (RFC-003 rev. 2, reauditada contra o memtier v1.2.0):**
   a revisão do E17 no memtier mudou o estado de três achados da RFC-003. Registro

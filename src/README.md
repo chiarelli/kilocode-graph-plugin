@@ -149,13 +149,16 @@ function formatMemoryBlock(facts: Fact[]): string | null   // null ⇒ não inje
 function factKey(fact: Fact): string                      // E8: uuid validado, fallback `text:<fato>`
 async function recallAndFormat(client, cfg, query, signal?): Promise<string | null>
 class MemoryInjector {                                    // dedup por turno (FR-104)
-  inject(query): Promise<InjectionResult | null>          // { block, facts, chars, recallMs }
+  inject(query): Promise<InjectionResult | null>          // { block, facts, lines, received, dropped, chars, recallMs }
   prepare(turnoId, query): Promise<MemoryPrep | null>     // E3c: sem commit (paralelismo)
   commit(prep, facts): InjectionResult | null             // E3c: dedup + formatação
 }
-// observabilidade do turno (base E7): loga `inject recall_ms=… facts=… injected_chars=…`
-// E8: linha vira `- <fato> (válido desde …) [id=<uuid>] [ep=<uuid> +N]`; o uuid
+// observabilidade do turno (base E7; caminho desde a E9):
+//   `inject recall_ms=… received=… facts=… lines=… dropped=… injected_chars=…`
+// E8/E9: linha vira `- <fato> (válido desde …) [id=<uuid>] [ep=<uuid>] …`; o uuid
 // vai COMPLETO e validado por forma (inválido ⇒ marcador omitido + 1 aviso/turno).
+// E9-S3: fatos de texto idêntico (sanitizado) colapsam numa linha com todos os ids
+// e a união dos episódios; `facts` conta itens, `lines` conta linhas, `dropped` = received − facts.
 ```
 
 ### `inject/code.ts` (E3c — implementado)

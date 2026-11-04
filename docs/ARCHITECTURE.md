@@ -61,7 +61,7 @@
 | Modo | Direção | O que | Quando |
 |---|---|---|---|
 | **Push** | plugin → turno | memória + `code/search` injetados | automático, todo turno |
-| **Pull** | modelo → MCP | 7 tools (`recall`, `ingest`, `code_search`, `code_sync`, `code_neighbors`, `memory_episodes`, `memory_neighbors`) | sob demanda do agente |
+| **Pull** | modelo → MCP | 8 tools (`recall`, `ingest`, `code_search`, `code_sync`, `code_neighbors`, `memory_episodes`, `memory_episode_facts`, `memory_neighbors`) | sob demanda do agente |
 
 O RAG automático (valor central) é **push**. As ferramentas MCP são **pull** — o
 modelo decide. Não se injeta o mesmo que já se oferece como tool.
@@ -102,9 +102,10 @@ E11) além de `workspace`.
 > `max_tokens` (A1) é opcional: sem ele o payload é o legado exato. O corte é por
 > **fato inteiro**, sem reordenar o ranking. Estouro do teto interno (16k) → 422.
 > `uuid` e `episodes` chegam no fio desde o memtier v1.1.0 e o plugin os consome
-> desde a E8: o bloco injeta `[id=<uuid>]` do fato e `[ep=<uuid> +N]` do primeiro
-> episódio (ver §5). Um uuid truncado ou malformado devolve `[]` em silêncio nas
-> tools — por isso o marcador só sai com a forma `8-4-4-4-12` completa.
+> desde a E8: o bloco injeta `[id=<uuid>]` do fato e um `[ep=<uuid>]` por
+> episódio de origem (ver §5). Um uuid truncado ou malformado devolve `[]` em
+> silêncio nas tools — por isso o marcador só sai com a forma `8-4-4-4-12`
+> completa.
 
 #### O que `depth` faz — BFS enraizada na query
 
@@ -301,10 +302,10 @@ Usado pelo E5 (degradação) para decidir se injeta ou segue sem memória.
 
 Transporte **Streamable HTTP**, `stateless_http=True`. O plugin **registra** este
 MCP remoto no Kilo (ver §3, `src/mcp/`); o bearer viaja no header
-`Authorization`. Tools (7, desde o memtier v1.1.0): `recall`, `ingest`,
+`Authorization`. Tools (8, desde o memtier v1.2.0): `recall`, `ingest`,
 `code_search`, `code_sync`, `code_neighbors`, `memory_episodes`,
-`memory_neighbors`. Auth é validada por middleware **antes** de qualquer tool
-(sem token → 401; IAM down → 503 fail-closed).
+`memory_episode_facts`, `memory_neighbors`. Auth é validada por middleware
+**antes** de qualquer tool (sem token → 401; IAM down → 503 fail-closed).
 
 ## 3. Componentes
 
@@ -517,14 +518,19 @@ mesmo turno (não há um segundo `transform`), com **sentinela própria**.
 
 Memória (sentinela `graph-memory`). Os marcadores de identidade vêm **no fim**
 da linha, com o uuid **completo** (36 chars): `[id=…]` é o uuid do fato, que
-`memory_neighbors` recebe em `uuid`; `[ep=…]` é o uuid do **primeiro** episódio
-(`+N` conta os demais), que `memory_episodes` recebe em `uuids`. Sem marcador
-válido a linha fica byte-idêntica à do formato antigo.
+`memory_neighbors` recebe em `uuid`; cada `[ep=…]` é o uuid de um episódio de
+origem da linha (todos eles), que `memory_episodes` recebe em `uuids`. Sem
+marcador válido a linha fica byte-idêntica à do formato antigo.
+
+Fatos de **texto idêntico** (após a sanitização) ocupam **uma** linha, com todos
+os `[id=…]` do grupo e a **união** dos `[ep=…]`, na ordem de primeira aparição:
+o colapso é de apresentação, não de identidade (o dedup por uuid do turno não
+muda, e todos os uuids do grupo entram no `seen`).
 
 ```
 <context graph-memory="true">
 [CONTEXTO DE MEMÓRIA]
-- O backend do Atlas roda em PostgreSQL 16 (válido desde 2026-04-22) [id=3f2504e0-4f89-11d3-9a0c-0305e82c3301] [ep=cdd38cb4-7eea-4b8f-9f13-3c1e6a2b9d47 +1]
+- O backend do Atlas roda em PostgreSQL 16 (válido desde 2026-04-22) [id=3f2504e0-4f89-11d3-9a0c-0305e82c3301] [ep=cdd38cb4-7eea-4b8f-9f13-3c1e6a2b9d47] [ep=9f13c1e6-a2b9-4d47-8cb4-7eea4b8f9f13]
 - O timeout de conexão foi ajustado para 30s
 </context>
 ```
