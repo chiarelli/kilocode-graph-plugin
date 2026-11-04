@@ -18,8 +18,13 @@
  *     **nunca lança** (NFR-03); `output.system` fora da forma ⇒ não escreve.
  *
  * Custo: reenviado a cada turno, então o teto é contrato (`≤ 1000` chars; a
- * redação final mede 707 com código e 555 sem — o rascunho media 870). Unidade
- * `chars/4` (ADR-009).
+ * redação final mede 778 com código e 657 sem — medição registrada, não pin).
+ * Unidade `chars/4` (ADR-009).
+ *
+ * E9-S1: a instrução só cita parâmetro que o servidor (v1.2.0) aceita —
+ * `depth` sai de `code_neighbors` (campo fixo em 1, `2` ⇒ 422) e
+ * `memory_episode_facts` entra (a tool mais barata do episódio aos fatos).
+ * `memory_episodes` declara o lote máximo; a linha de `[ep=…]` carrega todos.
  */
 
 /** Teto do texto da instrução (chars). Reenviado a cada turno: é contrato. */
@@ -64,31 +69,35 @@ export function systemRuntimeFrom(config: SystemConfig): SystemRuntime {
 
 /** Parágrafo 1 — o que o bloco é (amostra, não o conjunto). */
 const INTRO =
-  "O workspace tem um grafo consultável via MCP. Os blocos de contexto " +
-  "injetados (graph-memory e graph-code) são uma AMOSTRA, não o conjunto: " +
-  "cite pelo id e expanda quando a resposta exigir o que não está no bloco.";
+  "O workspace tem um grafo via MCP. Os blocos graph-memory e graph-code são " +
+  "uma AMOSTRA: cite pelo id e expanda o que faltar.";
 
 /** Parágrafo 2 — como expandir, com a chave de entrada de cada tool. */
 function expansionParagraph(rt: SystemRuntime): string {
   const lines = [
-    "- memory_neighbors (uuid do [id=…]): fatos vizinhos do fato.",
-    "- memory_episodes (uuids do [ep=…]): conteúdo original do episódio.",
-    "- recall (nova query; filtros as_of, depth, entity_types): outra busca.",
+    // `next_cursor` é o campo de SAÍDA; a entrada se chama `cursor`. Medido no
+    // v1.2.0: passar `next_cursor` como argumento é ignorado em silêncio.
+    "- memory_neighbors (uuid de [id=…]; limit ≤25, cursor de next_cursor): vizinhos.",
+    "- memory_episode_facts (uuid de [ep=…]): fatos do episódio.",
+    "- memory_episodes (uuids de [ep=…], até 5): texto do episódio.",
+    "- recall (query; as_of, depth, entity_types): outra busca.",
   ];
   if (rt.codeIndexEnabled) {
+    // `depth` NÃO aparece aqui: o campo é fixo em 1 no servidor (v1.2.0) e
+    // `depth: 2` é 422 — citar parâmetro recusado custa mais que não citar.
     lines.push(
-      "- code_neighbors (uuid do [id=…]; direction, edge_kind, depth): " +
-        "arestas do chunk.",
-      "- code_search (nova query; labels, min_score): outra busca de código.",
+      "- code_neighbors (uuid de [id=…]; direction, edge_kind): arestas.",
+      "- code_search (query; labels, min_score): outra busca.",
     );
   }
-  return `Expanda com as tools, usando o id como chave de entrada:\n${lines.join("\n")}`;
+  return `Expanda pelas tools, com o id como chave:\n${lines.join("\n")}`;
 }
 
-/** Parágrafo 3 — vocabulário dos ids. */
+/** Parágrafo 3 — vocabulário dos ids + semântica de `truncated` (sem nome de tool). */
 const VOCABULARY =
-  "Os ids: [id=…] é o uuid do fato ou do chunk; [ep=…] é o uuid do episódio " +
-  "de origem.";
+  "Ids são uuid completo (36 chars): malformado é 422, inexistente é vazio. " +
+  "[id=…] é o fato ou o chunk; [ep=…] é o episódio, e a linha traz todos. " +
+  "`truncated: true` = há mais: siga o `next_cursor` como `cursor` ou refaça a busca.";
 
 /**
  * Texto da instrução, derivado da config efetiva — `null` quando nada deve ser
