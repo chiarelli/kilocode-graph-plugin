@@ -193,7 +193,7 @@ Convenções válidas para todas as epics:
 > (nenhuma camada nova) e **sem `TODO(tracer-bullet):`**.
 - [x] **E9-S1** — Instrução correta e derivada do estado: sai `depth` de `code_neighbors`, entra `memory_episode_facts` + teto de 5 + `next_cursor` (P1+P2)
 - [x] **E9-S2** — Todos os episódios no `[ep=…]`: `+N` sai do código; item malformado omite só a si (P3)
-- [ ] **E9-S3** — Colapso de texto idêntico na apresentação, com todos os `[id=…]` e a união dos `[ep=…]` (P4)
+- [x] **E9-S3** — Colapso de texto idêntico na apresentação, com todos os `[id=…]` e a união dos `[ep=…]` (P4)
 - [ ] **E9-S4** — Observabilidade `received`/`lines`/`dropped`; o corte por `maxMemories` é no-op **contingente** ao servidor (P5)
 - [ ] **E9-S5** — Fechamento: docs de 8 tools, `ARCHITECTURE.md` mantém não-dirigidade, pinos E2E (P6+P7)
 
