@@ -256,7 +256,7 @@ export interface Fact {
    * anterior ao contrato; o bloco omite o marcador (E8 decisão 2).
    */
   uuid?: string;
-  /** uuids dos episódios de origem; o bloco usa só o primeiro (`[ep=… +N]`). */
+  /** uuids dos episódios de origem; o bloco emite um `[ep=…]` por episódio. */
   episodes?: string[];
 }
 

@@ -43,7 +43,7 @@ function instruction(over: Partial<SystemRuntime> = {}): string {
 
 // --- presença e derivação de tools -----------------------------------------
 
-test("system_instruction_present: inject+mcp+code_index ⇒ 1 elemento com as 5 tools", () => {
+test("system_instruction_present: inject+mcp+code_index ⇒ 1 elemento com as 6 tools", () => {
   const out = { system: ["prompt do host"] };
   appendInstruction(rt(), out);
   assert.equal(out.system.length, 2);
@@ -51,6 +51,7 @@ test("system_instruction_present: inject+mcp+code_index ⇒ 1 elemento com as 5 
   for (const tool of [
     "recall",
     "memory_episodes",
+    "memory_episode_facts",
     "memory_neighbors",
     "code_search",
     "code_neighbors",
@@ -91,11 +92,99 @@ test("system_runtime_ignores_code_enabled: push desligado não remove tools de c
 
 test("system_instruction_no_code: code_index desligado ⇒ memória, sem tools de código", () => {
   const text = instruction({ codeIndexEnabled: false });
-  assert.ok(text.includes("memory_neighbors"));
-  assert.ok(text.includes("memory_episodes"));
-  assert.ok(text.includes("recall"));
+  for (const tool of [
+    "memory_neighbors",
+    "memory_episode_facts",
+    "memory_episodes",
+    "recall",
+  ]) {
+    assert.ok(text.includes(tool), `falta a tool de memória ${tool}`);
+  }
   assert.ok(!text.includes("code_search"));
   assert.ok(!text.includes("code_neighbors"));
+  assert.ok(!text.includes("code_sync"));
+  assert.ok(!/\bingest\b/.test(text));
+});
+
+// --- E9-S1: contrato de uso das tools (P1 + P2) -----------------------------
+
+/** Linha da instrução que anuncia a tool; exige UMA ocorrência (sem mascarar). */
+function toolLine(text: string, tool: string): string {
+  const matches = text.split("\n").filter((l) => l.includes(`${tool} (`));
+  assert.equal(matches.length, 1, `esperava 1 linha de ${tool}, achei ${matches.length}`);
+  return matches[0]!;
+}
+
+test("instruction_no_depth_in_code_neighbors: `depth` saiu da linha de code_neighbors", () => {
+  const text = instruction({ codeIndexEnabled: true });
+  assert.ok(!toolLine(text, "code_neighbors").includes("depth"));
+});
+
+test("instruction_recall_keeps_depth: `depth` continua na linha de recall", () => {
+  const text = instruction({ codeIndexEnabled: true });
+  assert.ok(toolLine(text, "recall").includes("depth"));
+});
+
+test("instruction_lists_episode_facts: anuncia memory_episode_facts", () => {
+  const text = instruction({ codeIndexEnabled: true });
+  assert.ok(text.includes("memory_episode_facts"));
+  assert.ok(toolLine(text, "memory_episode_facts").includes("[ep=…]"));
+});
+
+test("instruction_episodes_batch_cap: declara o lote máximo de 5", () => {
+  const text = instruction({ codeIndexEnabled: true });
+  assert.ok(toolLine(text, "memory_episodes").includes("até 5"));
+});
+
+test("instruction_mentions_next_cursor: a linha da tool cita next_cursor (paginação)", () => {
+  const text = instruction({ codeIndexEnabled: true });
+  // O parágrafo 3 também cita `next_cursor`; a asserção tem de ser na LINHA da
+  // tool, senão remover o parâmetro de `memory_neighbors` passa despercebido.
+  assert.ok(toolLine(text, "memory_neighbors").includes("next_cursor"));
+});
+
+test("instruction_mentions_full_uuid: cita o uuid completo de 36 chars", () => {
+  const text = instruction({ codeIndexEnabled: true });
+  // `includes("36")` casaria "360"; o pin é a expressão do vocabulário.
+  assert.match(text, /uuid completo \(36 chars\)/);
+});
+
+test("instruction_tool_lines_pin_params: cada linha cita os campos do contrato", () => {
+  const text = instruction({ codeIndexEnabled: true });
+  const expected: Array<[string, string[]]> = [
+    ["memory_neighbors", ["[id=…]", "limit ≤25", "cursor de next_cursor"]],
+    ["memory_episode_facts", ["[ep=…]"]],
+    ["memory_episodes", ["uuids", "até 5"]],
+    ["recall", ["query", "as_of", "depth", "entity_types"]],
+    ["code_neighbors", ["[id=…]", "direction", "edge_kind"]],
+    ["code_search", ["query", "labels", "min_score"]],
+  ];
+  for (const [tool, fields] of expected) {
+    const line = toolLine(text, tool);
+    for (const field of fields) {
+      assert.ok(line.includes(field), `a linha de ${tool} não cita \`${field}\``);
+    }
+  }
+});
+
+test("instruction_cursor_mapping: ensina `cursor` como a entrada de next_cursor", () => {
+  const text = instruction({ codeIndexEnabled: true });
+  // Medido no v1.2.0: `next_cursor` como ARGUMENTO é ignorado em silêncio; o
+  // modelo precisa da tradução explícita.
+  const line = toolLine(text, "memory_neighbors");
+  assert.ok(line.includes("cursor de next_cursor"), line);
+  const para3 = text.split("\n\n")[2]!;
+  assert.ok(para3.includes("`next_cursor` como `cursor`"), para3);
+});
+
+test("instruction_paragraph3_names_no_tool: vocabulário não cita tool", () => {
+  // A estrutura fixada pela spec exige P3 sem nome de tool — é o que permite a
+  // instrução de memória continuar válida sem as tools de código.
+  const para3 = instruction({ codeIndexEnabled: true }).split("\n\n")[2]!;
+  assert.doesNotMatch(para3, /recall|memory_\w+|code_\w+/);
+  assert.match(para3, /\[id=/);
+  assert.match(para3, /\[ep=/);
+  assert.match(para3, /truncated/);
 });
 
 test("system_instruction_off: instruction_enabled=false ⇒ array intacto", () => {
@@ -169,13 +258,37 @@ test("system_output_not_array: system undefined/string ⇒ não lança, nada esc
   );
 });
 
-test("instruction_cost_ceiling: texto ≤ INSTRUCTION_MAX_CHARS (chars/4)", () => {
+test("instruction_cost_ceiling: texto ≤ INSTRUCTION_MAX_CHARS nos dois modos", () => {
   const full = instruction({ codeIndexEnabled: true });
+  const mem = instruction({ codeIndexEnabled: false });
   assert.ok(
     full.length <= INSTRUCTION_MAX_CHARS,
     `instrução com ${full.length} chars estoura o teto ${INSTRUCTION_MAX_CHARS}`,
   );
+  assert.ok(
+    mem.length <= INSTRUCTION_MAX_CHARS,
+    `instrução sem código com ${mem.length} chars estoura o teto ${INSTRUCTION_MAX_CHARS}`,
+  );
   assert.equal(INSTRUCTION_MAX_CHARS, 1000);
+});
+
+test("instruction_present_lists_six: com código ⇒ as 6 tools (4 memória + 2 código)", () => {
+  const text = instruction({ codeIndexEnabled: true });
+  for (const tool of [
+    "memory_neighbors",
+    "memory_episode_facts",
+    "memory_episodes",
+    "recall",
+    "code_neighbors",
+    "code_search",
+  ]) {
+    assert.ok(toolLine(text, tool), `falta ${tool}`);
+  }
+});
+
+test("instruction_episode_facts_gated_by_mcp: mcpEnabled=false ⇒ null (nenhuma tool)", () => {
+  assert.equal(buildInstruction(rt({ mcpEnabled: false })), null);
+  assert.equal(buildInstruction(rt({ mcpEnabled: false, codeIndexEnabled: false })), null);
 });
 
 test("instruction_three_paragraphs: estrutura fixada (o quê / como / ids)", () => {

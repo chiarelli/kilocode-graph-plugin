@@ -53,44 +53,41 @@ export type RecallClient = Pick<MemtierClient, "recall"> &
  * Quebras de linha viram espaço (um fato é UMA linha) e `<`/`>` do conteúdo são
  * neutralizados (`&lt;`/`&gt;`), de modo que nenhuma tag pode ser aberta ou
  * fechada pelo texto do fato. O wrapper (que é nosso) fica intacto.
+ *
+ * E9-S3: a neutralização cobre **todo** separador de linha (`\r\n`, `\r`, `\n`,
+ * `\u2028`, `\u2029`). `groupByText` conta linhas pelos grupos, então um
+ * separador que passasse renderizaria uma "linha" quebrada em duas e faria
+ * `lines` divergir do bloco — além de violar "um fato é UMA linha".
  */
 function sanitizeFactText(text: string): string {
-  return text.replace(/\r?\n/g, " ").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return text
+    .replace(/\r\n|[\r\n\u2028\u2029]/g, " ")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
 }
 
 /**
- * Formata um fato como linha, com procedência temporal quando houver `valid_at`.
- * `invalid_at` não aparece (o recall só devolve vigentes). Fato sem `valid_at`
- * não mostra data.
+ * Episódios VÁLIDOS do fato, na ordem do fio, sem duplicata (E9-S2).
  *
- * E8-S1: os marcadores de identidade vão no FIM da linha — `[id=<uuid>]` do fato
- * e `[ep=<uuid> +N]` do primeiro episódio. Ambos passam por `isValidUuid`
- * (forma `8-4-4-4-12`): um uuid torto degrada para a OMISSÃO do marcador, nunca
- * para um id que a tool devolveria vazio. A função é PURA — omitir não loga; o
- * aviso sai do injetor, que tem estado de turno (decisão 2).
+ * - `episodes` ausente/null/vazio/não-lista ⇒ `[]`;
+ * - item não-string ou fora da forma 8-4-4-4-12 ⇒ descartado;
+ * - dedup preservando a primeira aparição;
+ * - NÃO reordena.
+ *
+ * Um episódio torto no meio (`episodes[2]`) não derruba os vizinhos válidos: a
+ * omissão é **por item de `episodes`**, nunca por "o primeiro".
  */
-function formatFact(fact: Fact): string {
-  const suffix = fact.valid_at
-    ? ` (válido desde ${sanitizeFactText(fact.valid_at)})`
-    : "";
-  return `- ${sanitizeFactText(fact.fact)}${suffix}${identityMarkers(fact)}`;
-}
-
-/**
- * Marcadores `[id=…]` e `[ep=…]` de um fato, precedidos de espaço; `""` quando
- * nenhum é válido (a linha fica **byte-idêntica** à anterior — sem espaço
- * residual). Também decide, por campo, se houve degradação de forma, para o
- * injetor avisar uma vez por turno.
- */
-function identityMarkers(fact: Fact): string {
-  const markers: string[] = [];
-  if (isValidUuid(fact.uuid)) markers.push(`[id=${fact.uuid}]`);
-  const episodes = fact.episodes;
-  if (Array.isArray(episodes) && isValidUuid(episodes[0])) {
-    const extra = episodes.length - 1;
-    markers.push(extra > 0 ? `[ep=${episodes[0]} +${extra}]` : `[ep=${episodes[0]}]`);
+export function episodesOf(fact: Fact): string[] {
+  const eps = fact.episodes;
+  if (!Array.isArray(eps)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const ep of eps) {
+    if (!isValidUuid(ep) || seen.has(ep)) continue;
+    seen.add(ep);
+    out.push(ep);
   }
-  return markers.length > 0 ? ` ${markers.join(" ")}` : "";
+  return out;
 }
 
 /**
@@ -98,25 +95,29 @@ function identityMarkers(fact: Fact): string {
  * injetor loga uma vez por turno (decisão 2). Ausência (`undefined`/`null`/
  * `""`/lista vazia) é servidor antigo esperado: não conta.
  *
- * Conta o **item** (fato), não o campo: um fato com `uuid` E `episodes[0]`
- * tortos é UM item afetado, e o log diz "N item(ns)" — contar dois campos do
- * mesmo fato faria a mensagem mentir sobre quantos itens degradaram.
- * `episodes` presente mas que não é lista também é item afetado: o campo veio
- * no fio com forma fora do contrato, e degradar sem avisar é o que a decisão 2
- * proíbe.
+ * Conta o **item** (fato), não o campo: um fato com `uuid` E um episódio torto
+ * é UM item afetado, e o log diz "N item(ns)" — contar cada campo do mesmo fato
+ * faria a mensagem mentir sobre quantos itens degradaram. `episodes` presente
+ * mas que não é lista também é item afetado: o campo veio no fio com forma fora
+ * do contrato, e degradar sem avisar é o que a decisão 2 proíbe.
  */
 function invalidIdentityCount(facts: Fact[]): number {
   return facts.filter((f) => itemHasInvalidIdentity(f)).length;
 }
 
-/** O item tem alguma identidade presente porém malformada? */
+/**
+ * O item tem alguma identidade presente porém malformada?
+ *
+ * E9-S2: varre **todos** os episódios, não só o `[0]`. Com o `+N` fora, um
+ * episódio torto em índice ≥ 1 deixaria de ser avisado se o predicado olhasse
+ * só o primeiro — o aviso é o único sinal de que aquele marcador foi omitido.
+ */
 function itemHasInvalidIdentity(fact: Fact): boolean {
   if (presentButInvalid(fact.uuid)) return true;
   const episodes = fact.episodes;
   if (episodes === undefined || episodes === null) return false;
   if (!Array.isArray(episodes)) return true;
-  if (episodes.length === 0) return false;
-  return presentButInvalid(episodes[0]);
+  return episodes.some((ep) => presentButInvalid(ep));
 }
 
 /** Um valor existe no fio mas não é uuid válido (ausência não é anomalia). */
@@ -156,13 +157,116 @@ function dedupeByFactKey(facts: Fact[]): Fact[] {
 }
 
 /**
+ * Formata um **grupo** de fatos de texto idêntico como UMA linha (E9-S3).
+ * `invalid_at` não aparece (o recall só devolve vigentes). Grupo sem `valid_at`
+ * no primeiro fato não mostra data — mesmo que outro membro tenha.
+ *
+ * Marcadores: todos os `[id=…]` válidos do grupo (ordem de aparição, sem
+ * duplicata) e depois a **união** dos `[ep=…]` válidos (ordem de primeira
+ * aparição, sem duplicata). A união preserva a decisão 3: dois fatos de mesmo
+ * texto podem ter episódios diferentes, e nenhum deles some.
+ */
+function formatGroup(group: FactGroup): string {
+  const first = group.facts[0];
+  const date = first?.valid_at?.trim();
+  const suffix = date ? ` (válido desde ${sanitizeFactText(date)})` : "";
+  return `- ${group.text}${suffix}${groupMarkers(group)}`;
+}
+
+/** Marcadores `[id=…]`/`[ep=…]` do grupo (ids primeiro, depois a união de eps). */
+function groupMarkers(group: FactGroup): string {
+  const ids = new Set<string>();
+  for (const f of group.facts) {
+    if (isValidUuid(f.uuid)) ids.add(f.uuid);
+  }
+  const eps = new Set<string>();
+  for (const f of group.facts) {
+    for (const ep of episodesOf(f)) eps.add(ep);
+  }
+  const markers = [
+    ...[...ids].map((id) => `[id=${id}]`),
+    ...[...eps].map((ep) => `[ep=${ep}]`),
+  ];
+  return markers.length > 0 ? ` ${markers.join(" ")}` : "";
+}
+
+/** Um grupo de fatos de texto idêntico (já sanitizado), na ordem de aparição. */
+export interface FactGroup {
+  /**
+   * Texto do grupo: sanitizado, com `trim()` e espaços internos colapsados —
+   * exatamente a chave de agrupamento. É o texto exibido na linha, então dois
+   * fatos que colapsam na mesma chave produzem a mesma linha em qualquer ordem.
+   */
+  text: string;
+  /** >= 1; todos com o mesmo texto sanitizado. Nunca reordenado. */
+  facts: Fact[];
+}
+
+/**
+ * Chave de agrupamento — e texto exibido — sobre o texto **já sanitizado**:
+ * `trim()` + colapso de espaços internos. Não normaliza caixa, acento nem
+ * pontuação: dois textos que só diferem nisso são fatos distintos. Sanitizar
+ * antes de agrupar é deliberado: o bloco mostra o sanitizado, e dois textos que
+ * colapsam depois da sanitização são o mesmo texto no bloco.
+ *
+ * O texto do grupo É esta chave (não o cru do primeiro fato): assim a linha não
+ * depende da ordem de chegada (`"a  b"` e `"a b"` produzem a mesma linha) e a
+ * sanitização acontece uma vez só por fato.
+ *
+ * Texto vazio ou só de espaços colapsa na chave `""`: esses fatos viram UMA linha
+ * `- ` com os marcadores deles. É perda de texto que já não existia (o fato não
+ * tinha conteúdo legível), não de identidade — os uuids continuam na linha.
+ */
+function groupKey(fact: Fact): string {
+  return sanitizeFactText(fact.fact).trim().replace(/\s+/g, " ");
+}
+
+/**
+ * Agrupa por texto sanitizado, preservando a ordem de primeira aparição dos
+ * grupos e a ordem interna de cada um. Função **pura** (exportada porque é
+ * testável direto — não é plumbing entre camadas).
+ *
+ * O `factKey` (dedup por uuid) **não** muda: dois fatos de mesmo texto continuam
+ * sendo dois fatos; o que muda é que passam a ocupar uma linha.
+ */
+export function groupByText(facts: Fact[]): FactGroup[] {
+  const index = new Map<string, FactGroup>();
+  const out: FactGroup[] = [];
+  for (const f of facts) {
+    const key = groupKey(f);
+    const existing = index.get(key);
+    if (existing) {
+      existing.facts.push(f);
+      continue;
+    }
+    const group: FactGroup = { text: key, facts: [f] };
+    index.set(key, group);
+    out.push(group);
+  }
+  return out;
+}
+
+/**
+ * Monta o bloco a partir dos grupos já calculados. Lista vazia ⇒ `null` — o
+ * chamador não injeta bloco vazio. Existe para `commit` reaproveitar o mesmo
+ * agrupamento que usa para contar `lines` (sem agrupar duas vezes, e sem uma
+ * segunda contagem poder divergir da formatação).
+ */
+function formatGroupsBlock(groups: FactGroup[]): string | null {
+  if (groups.length === 0) return null;
+  const lines = groups.map(formatGroup).join("\n");
+  return `\n\n<context ${MEMORY_SENTINEL}="true">\n${MEMORY_HEADER}\n${lines}\n</context>`;
+}
+
+/**
  * Monta o bloco injetado (procedência + sentinela). Lista vazia ⇒ `null` — o
  * chamador não injeta bloco vazio.
+ *
+ * E9-S3: colapsa textos idênticos em uma linha (internamente). A assinatura
+ * pública NÃO muda — o agrupamento é detalhe de formatação.
  */
 export function formatMemoryBlock(facts: Fact[]): string | null {
-  if (facts.length === 0) return null;
-  const lines = facts.map(formatFact).join("\n");
-  return `\n\n<context ${MEMORY_SENTINEL}="true">\n${MEMORY_HEADER}\n${lines}\n</context>`;
+  return formatGroupsBlock(groupByText(facts));
 }
 
 /**
@@ -172,8 +276,14 @@ export function formatMemoryBlock(facts: Fact[]): string | null {
 export interface InjectionResult {
   /** Bloco formatado, pronto para virar um part de texto. */
   block: string;
-  /** Nº de fatos injetados (após orçamento e dedup). */
+  /** Nº de fatos injetados (após orçamento e dedup). Pode ser > `lines`. */
   facts: number;
+  /** Linhas do bloco (após colapso de texto idêntico). */
+  lines: number;
+  /** Itens devolvidos pelo recall, antes do dedup do turno. */
+  received: number;
+  /** `received - facts`: itens que não chegaram ao bloco. */
+  dropped: number;
   /** Chars do bloco injetado. */
   chars: number;
   /** Latência do recall HTTP (ms). */
@@ -196,6 +306,8 @@ function recallOpts(cfg: RecallConfig, signal?: AbortSignal): RecallOpts {
  */
 export interface MemoryPrep {
   facts: Fact[];
+  /** Itens crus do recall (antes do filtro de `seen`) — base de `dropped`. */
+  received: number;
   recallMs: number;
 }
 
@@ -233,10 +345,11 @@ async function runRecall(
   return { result, recallMs };
 }
 
-/** Linha de observabilidade do turno (E7): recall_ms/facts/injected_chars. */
+/** Linha de observabilidade do turno (E7; campos de caminho desde a E9-S4). */
 export function logInjection(m: InjectionResult): void {
   log(
-    `inject recall_ms=${m.recallMs} facts=${m.facts} injected_chars=${m.chars}`,
+    `inject recall_ms=${m.recallMs} received=${m.received} facts=${m.facts} ` +
+      `lines=${m.lines} dropped=${m.dropped} injected_chars=${m.chars}`,
   );
 }
 
@@ -352,6 +465,9 @@ export class MemoryInjector {
    * checa "um bloco por turno", faz o recall e devolve os fatos **filtrados pelo
    * dedup** e cortados ao teto `maxMemories`. `null` ⇒ nada a preparar (turno já
    * injetou / teto zero). **Lança** o erro do client — o orquestrador decide.
+   *
+   * `received` é o tamanho cru de `result.facts`, medido ANTES do filtro de
+   * `seen`: é o denominador de `dropped`, que cobre dedup e corte por teto.
    */
   async prepare(turnoId: string, query: string): Promise<MemoryPrep | null> {
     if (!this.beginTurn(turnoId)) return null;
@@ -361,12 +477,13 @@ export class MemoryInjector {
       query,
       timeoutSignal(this.cfg),
     );
+    const received = result.facts.length;
     const fresh = dedupeByFactKey(
       result.facts.filter((f) => !this.seen.has(factKey(f))),
     );
     const facts = fresh.slice(0, Math.max(0, this.cfg.maxMemories));
     this.warnInvalidIds(facts);
-    return { facts, recallMs };
+    return { facts, received, recallMs };
   }
 
   /**
@@ -377,13 +494,22 @@ export class MemoryInjector {
    * semântica do E2 — a próxima passada do `transform` pode tentar de novo).
    */
   commit(prep: MemoryPrep, facts: Fact[]): InjectionResult | null {
-    const block = formatMemoryBlock(facts);
+    // Agrupa UMA vez: o mesmo agrupamento formata o bloco e conta `lines`, então
+    // `lines` não pode divergir do bloco por uma segunda passada.
+    const groups = groupByText(facts);
+    const block = formatGroupsBlock(groups);
     if (!block) return null;
+    // E9-S3: marca TODOS os uuids de TODOS os fatos injetados. Se marcasse só o
+    // primeiro de um grupo colapsado, o segundo voltaria no turno seguinte como
+    // linha separada — perda silenciosa de memória.
     for (const f of facts) this.seen.add(factKey(f));
     this.injectedThisTurn = true;
     const injection: InjectionResult = {
       block,
       facts: facts.length,
+      lines: groups.length,
+      received: prep.received,
+      dropped: prep.received - facts.length,
       chars: block.length,
       recallMs: prep.recallMs,
     };

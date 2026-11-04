@@ -117,15 +117,15 @@ O `kilo-openviking-plugin` funciona, mas tem três limitações herdadas do prov
 |---|---|---|
 | FR-601 | Registrar o MCP remoto do memtier **implicitamente** | `client.mcp.add` (`type:"remote"`, URL `…/v1/mcp`, header `Authorization: Bearer`) + `connect`, no boot do plugin; reuso de `registerOpenVikingMcp`. **O usuário não precisa definir nada em `kilo.jsonc`** |
 | FR-602 | Não duplicar registro | Se `kilo.jsonc` já define o MCP do memtier, o plugin **não** registra por cima (idempotência); registro implícito é o caminho padrão |
-| FR-603 | Ferramentas disponíveis ao modelo | 7 tools listáveis e chamáveis pelo agente: `recall`, `ingest`, `code_search`, `code_sync`, `code_neighbors`, `memory_episodes`, `memory_neighbors` (as três últimas desde o memtier v1.1.0) |
+| FR-603 | Ferramentas disponíveis ao modelo | 8 tools listáveis e chamáveis pelo agente: `recall`, `ingest`, `code_search`, `code_sync`, `code_neighbors`, `memory_episodes`, `memory_episode_facts`, `memory_neighbors` (as três últimas desde o memtier v1.1.0; `memory_episode_facts` desde o v1.2.0) |
 | FR-604 | Degradação | MCP indisponível ⇒ turno segue; falha de registro é logada, nunca fatal |
 
-> **Navegação — DESBLOQUEADA no memtier v1.1.0.** O servidor publica
-> `code_neighbors`, `memory_episodes` e `memory_neighbors` (7 tools no total) e
-> `code_search` devolve o `uuid` do chunk como 9º campo aditivo. O plugin herda
-> as tools pelo registro do MCP (que é por servidor), sem código novo, e **não**
-> reimplementa navegação por HTTP (ADR-006). Ver
-> [`docs/rfc/001`](rfc/001-navegacao-e-integridade-do-grafo-de-codigo.md).
+> **Navegação — DESBLOQUEADA no memtier v1.1.0 e ampliada no v1.2.0.** O servidor
+> publica `code_neighbors`, `memory_episodes`, `memory_episode_facts` e
+> `memory_neighbors` (8 tools no total) e `code_search` devolve o `uuid` do chunk
+> como 9º campo aditivo. O plugin herda as tools pelo registro do MCP (que é por
+> servidor), sem código novo, e **não** reimplementa navegação por HTTP (ADR-006).
+> Ver [`docs/rfc/001`](rfc/001-navegacao-e-integridade-do-grafo-de-codigo.md).
 
 ### Escopo e configuração
 

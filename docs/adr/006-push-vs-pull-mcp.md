@@ -28,7 +28,7 @@ o modelo decide se usa, como qualquer MCP tool"*.
 | Modo | Direção | O que | Quando |
 |---|---|---|---|
 | **Push** | plugin → turno | memória + `code/search` injetados | automático, todo turno |
-| **Pull** | modelo → MCP | 7 tools: `recall`/`ingest`/`code_search`/`code_sync` + `code_neighbors`/`memory_episodes`/`memory_neighbors` | sob demanda do agente |
+| **Pull** | modelo → MCP | 8 tools: `recall`/`ingest`/`code_search`/`code_sync` + `code_neighbors`/`memory_episodes`/`memory_episode_facts`/`memory_neighbors` | sob demanda do agente |
 
 O **RAG automático** (valor central do produto) é push — o modelo não precisa
 saber pedir. As **ferramentas MCP** são pull — poder extra que o modelo aciona.
@@ -68,10 +68,11 @@ orçamento do turno duas vezes com o mesmo conteúdo.
 > era impossível nas duas pontas (ver
 > [`RFC-001`](../rfc/001-navegacao-e-integridade-do-grafo-de-codigo.md)).
 
-**Resolvido em 2026-10-30 (memtier v1.1.0).** O servidor publica **7** tools —
-`recall`, `ingest`, `code_search`, `code_sync`, `code_neighbors`,
-`memory_episodes`, `memory_neighbors` — e `code_search` devolve o `uuid` do
-chunk como 9º campo aditivo.
+**Resolvido em 2026-10-30 (memtier v1.1.0) e ampliado no v1.2.0.** O servidor
+publica **8** tools — `recall`, `ingest`, `code_search`, `code_sync`,
+`code_neighbors`, `memory_episodes`, `memory_episode_facts`, `memory_neighbors`
+— e `code_search` devolve o `uuid` do chunk como 9º campo aditivo.
+`memory_episode_facts` (v1.2.0) é a tool mais barata do episódio aos fatos.
 
 A decisão original **vale como escrita**: o plugin **não** reimplementa
 navegação por HTTP; ele herda as tools pelo registro do MCP, que é **por
@@ -86,6 +87,6 @@ modelo.
 - `src/mcp/kilo-config.ts` — lê o `kilo.jsonc` (JSONC) e respeita um `mcp.<name>`
   já definido pelo usuário (idempotência, FR-602).
 - E2E (`tests/e2e/test_e2e_mcp.test.ts`, gated `E2E=1`) prova o registro
-  implícito e as **7 tools** listáveis/chamáveis via cliente MCP real.
+  implícito e as **8 tools** listáveis/chamáveis via cliente MCP real.
 - Navegação **é** prometida desde o v1.1.0: `code_neighbors`, `memory_episodes`
   e `memory_neighbors` são expostas ao modelo pelo MCP.

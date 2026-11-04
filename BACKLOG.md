@@ -186,6 +186,17 @@ Convenções válidas para todas as epics:
 - [x] **E8-S2** — Instrução de sistema: `system.transform` derivado da config efetiva (`mcp.enabled`; código por `code_index.enabled`, não `inject.code_enabled` — pull ≠ push)
 - [x] **E8-S3** — Fechamento: E2E de ida-e-volta (id → tool), `chunkUuid` eliminado, docs
 
+### E9 — Contrato de uso das tools de navegação
+> **Fonte:** [RFC-003 rev. 2](docs/rfc/003-contrato-de-uso-das-tools-de-navegacao.md) ·
+> spec [`specs/e9-contrato-de-uso-das-tools-stories.md`](specs/e9-contrato-de-uso-das-tools-stories.md).
+> Reauditada contra o memtier **v1.2.0**; P6 fechado, P5 reescopado. **Sem tracer bullet**
+> (nenhuma camada nova) e **sem `TODO(tracer-bullet):`**.
+- [x] **E9-S1** — Instrução correta e derivada do estado: sai `depth` de `code_neighbors`, entra `memory_episode_facts` + teto de 5 + `next_cursor` (P1+P2)
+- [x] **E9-S2** — Todos os episódios no `[ep=…]`: `+N` sai do código; item malformado omite só a si (P3)
+- [x] **E9-S3** — Colapso de texto idêntico na apresentação, com todos os `[id=…]` e a união dos `[ep=…]` (P4)
+- [x] **E9-S4** — Observabilidade `received`/`lines`/`dropped`; o corte por `maxMemories` é no-op **contingente** ao servidor (P5)
+- [x] **E9-S5** — Fechamento: docs de 8 tools, `ARCHITECTURE.md` mantém não-dirigidade, pinos E2E (P6+P7)
+
 ---
 
 ## Protocolo tracer bullet (obrigatório onde indicado)
@@ -239,6 +250,7 @@ unidade com happy path e unhappy path**:
 | **E3a — Coletor de código** | **SIM** — spawn do indexer → `chunk_emitted` → `/v1/code/sync` (1 arquivo) | **SIM** — ciclo de vida real (cresce/encolhe/deleta) | E1, rust-ast-indexer |
 | **E3b — Registro do MCP do memtier** | **SIM** — `status`→`add`→`connect` do MCP remoto no boot | **SIM** — tools listáveis/chamáveis via cliente MCP | memtier MCP ✅ |
 | **E8 — Identidade no bloco e instrução de uso** | **SIM, na S2** — `system.transform` nunca atravessou camada nenhuma; a S1 é aditiva | **SIM** — id injetado → `memory_episodes`/`code_neighbors` devolve conteúdo | E2, E3c, E3b, memtier v1.1.0 ✅ |
+| **E9 — Contrato de uso das tools de navegação** | **NÃO** — texto, formatação e observabilidade sobre superfícies já provadas; a fatia vertical do `system.transform` é da E8 | **SIM** — cada parâmetro citado na instrução é aceito pelo servidor; todo `[ep=…]` resolve | E8, memtier v1.2.0 ✅ |
 
 ---
 
@@ -362,6 +374,40 @@ código para `uuid`.
 
 ---
 
+## E9 — Contrato de uso das tools de navegação
+
+> **Objetivo:** o que a instrução ensina tem de ser **executável** no servidor que
+> existe. A E8 entregou os ids no bloco e o protocolo de expansão; esta epic
+> corrige o protocolo (parâmetro recusado, tool ausente, lote não declarado), dá
+> caminho ao `[ep=…]` de fatos multi-episódio, para de gastar slots com texto
+> repetido e torna a perda no caminho observável.
+
+**Entrega:** texto novo em `src/hooks/system.ts` (sai `depth` de
+`code_neighbors`, entra `memory_episode_facts`, teto de 5, `next_cursor`);
+`identityMarkers` emitindo um `[ep=…]` por episódio; colapso de texto idêntico em
+`src/inject/memory.ts`; `InjectionResult` com `received`/`dropped`; docs com as
+**8** tools.
+
+**Tracer bullet:** **NÃO.** Nenhuma camada nova é atravessada — `system.transform`
+já vai de ponta a ponta desde a E8-S2 e o bloco é injetado desde a E2. Zero
+marcadores `TODO(tracer-bullet):`.
+
+**Critérios de aceite:**
+- Nenhum parâmetro citado na instrução é recusado pelo servidor (E2E chama cada
+  tool com os parâmetros citados).
+- Todo `[ep=…]` do bloco resolve `memory_episodes` **e** `memory_episode_facts`.
+- O bloco não contém `+N`.
+- Texto idêntico ocupa **uma** linha com todos os `[id=…]` e a união dos `[ep=…]`.
+- `inject … received=N facts=M lines=L dropped=K` no log; `dropped == received - facts`.
+- Nenhum documento afirma "7 tools"; `ARCHITECTURE.md` **mantém** a afirmação de
+  não-dirigidade (o v1.2.0 a tornou verdadeira: 0% assimétrico em 702 e 155 pares).
+
+**Fora de escopo:** dedup de entidade/fato na origem (upstream do graphiti) ·
+detecção de versão do servidor no boot · paginação automática pelo plugin ·
+inventar `truncated` sem `max_tokens`.
+
+---
+
 ## Pendências conhecidas de contrato (medidas 2026-10-14, antes da primeira onda)
 
 Não bloqueiam a E1; **bloqueiam a E3a**. Ficam registradas para não serem
@@ -427,6 +473,56 @@ redescobertas no meio do loop.
 ## Histórico de revisão
 
 > Registro append-only das decisões de escopo. Não editar entradas antigas.
+
+- **2026-11-04 — E9 fechada (S1–S5):** a instrução passou a citar só parâmetro
+  executável e a 8ª tool; o bloco emite um `[ep=…]` por episódio (sem `+N`);
+  texto idêntico colapsa numa linha com todos os ids e a união dos episódios; a
+  observabilidade publica `received`/`facts`/`lines`/`dropped`. Resultado medido:
+  - `npm test` **744 testes, 713 pass, 31 skip, 0 fail** (baseline da spec era
+    694/665/29; a S1 acrescentou testes e o delta é para cima, nunca para baixo).
+  - `grep -rnF "+N]" src/` → vazio; `grep "primeiro episódio"` → vazio;
+    `7 tools`/`Tools (7)`/`publica **7**` nos docs vivos → vazio.
+    `ARCHITECTURE.md:255-258` **mantém** a não-dirigidade (decisão 6).
+  - E2E de parâmetros da S1: **4/4** no harness de MCP (conjunto exato de 8 tools
+    bate com `tools/list` real). E2E da S5: **5 pass / 1 skip / 0 fail** — o skip
+    é o caso de CÓDIGO por falta de `E2E_CODE_TOKEN` no ambiente, não um defeito.
+  - O memtier **local** (`127.0.0.1:8400`) responde `tools/list` e
+    `memory_episode_facts`, mas `recall`/`code_search` dão **500** porque o
+    provider de embeddings configurado recusa a chave (`AuthenticationError:
+    API-key is blocked`, medido em `docker logs memtier`). Isso é credencial
+    externa, não código do plugin: o E2E foi rodado contra o memtier **remoto**
+    do `KILOCODE_GRAPH_URL`, que devolve `200` e exercita o mesmo contrato.
+  - Achado de teste corrigido: o texto de um fato deste repo cita o formato
+    antigo (`[ep=<uuid> +N]`) literalmente, então um regex de `+N` no bloco
+    inteiro dava falso positivo. A asserção passou a olhar só a CAUDA de
+    marcadores da linha (onde o marcador de verdade mora).
+
+- **2026-11-04 — E9 especada (RFC-003 rev. 2, reauditada contra o memtier v1.2.0):**
+  a revisão do E17 no memtier mudou o estado de três achados da RFC-003. Registro
+  do que **não** se faz, para a próxima sessão não reabrir:
+  1. **P6 (não-dirigidade) fechado.** A rev. 1 mandou acrescentar ressalva em
+     `ARCHITECTURE.md:265`. O v1.2.0 corrigiu o defeito de plano (FalkorDB #2100) e
+     a simetria medida é **0% assimétrico** em duas amostras independentes (702 e
+     155 pares), sem truncamento. A afirmação original está
+     **correta** e fica; seguir a RFC em vez da medição seria o erro.
+  2. **P5 reescopado.** O `dropped` não mede corte por `maxMemories` no caso
+     normal: o `recall` já é enviado com `limit = maxMemories`, então o corte só
+     ocorre se o servidor devolver mais que `limit`. Isso é **contingente**, não
+     estrutural — o cliente não pode garantir. O que perde em silêncio, sempre, é o
+     **dedup do turno**. `dropped = received - facts` cobre os dois casos, e o
+     colapso de texto **não** infla `dropped` (conta itens, não linhas).
+  3. **P2 (uuid truncado) deixou de ser silencioso.** `pattern` no `Field`
+     (E17-S2) faz prefixo e maiúsculas virarem **422**; uuid canônico inexistente
+     continua `200 []`. A decisão da E8 de omitir marcador malformado fica
+     **validada**, não obsoleta.
+  4. **P4 confirmado e agora com causa.** O par de texto idêntico do v1.2.0
+     (`c95ed41b`/`959f228c`) tem pontas distintas — é resolução de entidade do
+     graphiti, não repetição do LLM. O colapso da E9-S3 é de **apresentação**; o
+     dedup por `(group_id, fact)` está rejeitado por medição (2 de 2 grupos com
+     pontas em conflito).
+  5. **Terceiro achado novo (P7):** os docs publicam **7** tools; o v1.2.0 publica
+     **8**. O pin `test_e2e_mcp` fixa o conjunto exato e **falha** contra o v1.2.0 —
+     migra junto com a E9-S5.
 
 - **2026-10-14 — decisões do dono sobre config e ambiente (pós-revisão das specs):**
   1. `inject.enabled` default = **`false`** (desligado). O `true` que aparecia em

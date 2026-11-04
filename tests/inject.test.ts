@@ -42,6 +42,11 @@ function fact(text: string, validAt: string | null = null): Fact {
   return { fact: text, valid_at: validAt, invalid_at: null, score: 1 };
 }
 
+/** Stub estreito de recall (sem rede) — mesma forma do stub de `e8_s1`. */
+function recallStub(facts: Fact[]) {
+  return { recall: async () => ({ facts }) };
+}
+
 test("recall_body_shape: body tem workspace/program/query/limit/max_tokens", async () => {
   let body: Record<string, unknown> = {};
   const client = new MemtierClient({
@@ -361,7 +366,7 @@ test("health_gate_blocks_recall: health degradado ⇒ sem part", async () => {
   assert.equal(messages[0]?.parts.length, 1);
 });
 
-test("observability_log: inject loga recall_ms/facts/injected_chars", async () => {
+test("observability_log: inject loga recall_ms/received/facts/lines/dropped/chars", async () => {
   const { injector } = rt([fact("f0"), fact("f1")], { maxMemories: 5 });
   const logPath = "/tmp/kilocode-graph-plugin.log";
   const before = readFileSync(logPath, "utf-8").length;
@@ -371,7 +376,154 @@ test("observability_log: inject loga recall_ms/facts/injected_chars", async () =
   assert.equal(injection.chars, injection.block.length);
   assert.ok(injection.recallMs >= 0);
   const appended = readFileSync(logPath, "utf-8").slice(before);
-  assert.match(appended, /inject recall_ms=\d+ facts=2 injected_chars=\d+/);
+  assert.match(
+    appended,
+    /inject recall_ms=\d+ received=2 facts=2 lines=2 dropped=0 injected_chars=\d+/,
+  );
+});
+
+// --- E9-S4: observabilidade do caminho até o bloco --------------------------
+// `facts` continua contando ITENS; `lines` é o campo novo; `dropped` cobre todos
+// os motivos de ausência (`received - facts`).
+
+test("injection_logs_received_facts_lines_dropped: 5 recebidos, 3 já vistos, 2 injetados", async () => {
+  // Caminho real com corte DEPOIS do prepare (é o que `applyJointBudget` faz):
+  // `received` nasce cru no prepare (5), `facts` é a lista final (2), `dropped`
+  // é derivado no commit (5 - 2 = 3).
+  const all = [
+    fact("a", "2026-01-01"),
+    fact("b", "2026-01-01"),
+    fact("c", "2026-01-01"),
+    fact("d", "2026-01-01"),
+    fact("e", "2026-01-01"),
+  ];
+  const injector = new MemoryInjector(recallStub(all), { maxMemories: 5 });
+  const prep = await injector.prepare("t1", "q");
+  assert.ok(prep);
+  assert.equal(prep.received, 5);
+
+  const logPath = "/tmp/kilocode-graph-plugin.log";
+  const before = readFileSync(logPath, "utf-8").length;
+  const injection = injector.commit(prep, prep.facts.slice(0, 2));
+  assert.ok(injection);
+  assert.equal(injection.received, 5);
+  assert.equal(injection.facts, 2);
+  assert.equal(injection.lines, 2);
+  assert.equal(injection.dropped, 3);
+  assert.equal(injection.dropped, injection.received - injection.facts);
+  const appended = readFileSync(logPath, "utf-8").slice(before);
+  assert.match(
+    appended,
+    /inject recall_ms=\d+ received=5 facts=2 lines=2 dropped=3 injected_chars=\d+/,
+  );
+});
+
+test("injection_received_is_measured_before_seen: `received` conta o fio cru, `facts` o pós-dedup", async () => {
+  // Prova a origem de `received` (decisão 5): `result.facts.length` ANTES do
+  // filtro de `seen`. Se `received` fosse medido DEPOIS do filtro, esta passada
+  // reportaria `received=0` em vez de 2 — escondendo que o recall trouxe itens.
+  const all = [fact("a", "2026-01-01"), fact("b", "2026-01-01")];
+  const injector = new MemoryInjector(recallStub(all), { maxMemories: 5 });
+  await injector.inject("t1", "q");
+  // Libera o gate do turno (o `seen` permanece): só o filtro de `seen` age.
+  (injector as unknown as { injectedThisTurn: boolean }).injectedThisTurn = false;
+  const prep = await injector.prepare("t1", "q");
+  assert.ok(prep);
+  assert.equal(prep.received, 2, "o fio trouxe 2 (medido antes do `seen`)");
+  assert.equal(prep.facts.length, 0, "os 2 já estavam no seen");
+  const injection = injector.commit(prep, prep.facts);
+  assert.equal(injection, null, "nada novo ⇒ sem bloco, sem log");
+});
+
+test("injection_dropped_zero: nada descartado ⇒ dropped=0", async () => {
+  const injector = new MemoryInjector(
+    recallStub([fact("a"), fact("b")]),
+    { maxMemories: 5 },
+  );
+  const injection = await injector.inject("t1", "q");
+  assert.ok(injection);
+  assert.equal(injection.received, 2);
+  assert.equal(injection.facts, 2);
+  assert.equal(injection.dropped, 0);
+  assert.ok(injection.facts <= injection.received);
+  assert.ok(injection.lines <= injection.facts);
+});
+
+test("injection_collapse_does_not_inflate_dropped: 2 colapsados em 1 linha ⇒ dropped=0", async () => {
+  const injector = new MemoryInjector(
+    recallStub([
+      { fact: "igual", valid_at: "2026-01-01", invalid_at: null, score: 1, uuid: "3f2504e0-4f89-11d3-9a0c-0305e82c3301" },
+      { fact: "igual", valid_at: "2026-01-01", invalid_at: null, score: 1, uuid: "cdd38cb4-7eea-4b8f-9f13-3c1e6a2b9d47" },
+    ]),
+    { maxMemories: 5 },
+  );
+  const injection = await injector.inject("t1", "q");
+  assert.ok(injection);
+  assert.equal(injection.received, 2);
+  assert.equal(injection.facts, 2);
+  assert.equal(injection.lines, 1);
+  assert.equal(injection.dropped, 0);
+});
+
+test("injection_facts_can_exceed_lines: colapso + duplicata de identidade ⇒ facts ≥ lines", async () => {
+  const { injector } = rt(
+    [
+      fact("igual", "2026-01-01"),
+      fact("igual", "2026-01-01"),
+      // Mesma identidade textual do primeiro (sem uuid) ⇒ dedup por factKey.
+      { fact: "igual", valid_at: "2026-01-01", invalid_at: null, score: 1 },
+    ],
+    { maxMemories: 10 },
+  );
+  const injection = await injector.inject("t1", "q");
+  assert.ok(injection);
+  assert.equal(injection.received, 3);
+  assert.equal(injection.facts, 1, "identidade textual igual ⇒ um só fato");
+  assert.equal(injection.lines, 1);
+  assert.equal(injection.dropped, injection.received - injection.facts);
+  assert.ok(injection.dropped > 0, "dedup infla dropped");
+});
+
+test("injection_collapse_only_exceeds_lines: 2 uuids, mesmo texto ⇒ facts=2, lines=1", async () => {
+  const { injector } = rt(
+    [
+      { fact: "igual", valid_at: "2026-01-01", invalid_at: null, score: 1, uuid: "3f2504e0-4f89-11d3-9a0c-0305e82c3301" },
+      { fact: "igual", valid_at: "2026-01-01", invalid_at: null, score: 1, uuid: "cdd38cb4-7eea-4b8f-9f13-3c1e6a2b9d47" },
+    ],
+    { maxMemories: 10 },
+  );
+  const injection = await injector.inject("t1", "q");
+  assert.ok(injection);
+  assert.equal(injection.received, 2);
+  assert.equal(injection.facts, 2);
+  assert.equal(injection.lines, 1);
+  assert.equal(injection.dropped, 0, "colapso NÃO infla dropped");
+});
+
+test("injection_dedup_drops_before_cut: teto menor que recebido ⇒ dropped > 0", async () => {
+  const all = [fact("a"), fact("b"), fact("c"), fact("d"), fact("e")];
+  const injector = new MemoryInjector(recallStub(all), { maxMemories: 2 });
+  const injection = await injector.inject("t1", "q");
+  assert.ok(injection);
+  assert.equal(injection.received, 5);
+  assert.equal(injection.facts, 2);
+  assert.equal(injection.dropped, 3);
+  assert.equal(injection.dropped, injection.received - injection.facts);
+  assert.ok(injection.facts <= injection.received);
+  assert.ok(injection.lines <= injection.facts);
+});
+
+test("apply_budget_returns_same_list_under_teto: lista ≤ teto ⇒ mesmos itens, mesma ordem", () => {
+  // Sem corte, o orçamento não reordena nem descarta: os MESMOS itens e a mesma
+  // ordem. Não fixa identidade de referência — uma cópia é contrato válido e não
+  // pode quebrar o teste; o que importa é o conteúdo e a ordem.
+  const facts = [fact("a"), fact("b")];
+  const kept = applyBudget(facts, { maxMemories: 5 });
+  assert.equal(kept.length, facts.length);
+  assert.deepEqual(
+    kept.map((f) => f.fact),
+    ["a", "b"],
+  );
 });
 
 test("timeout_no_inject: recall pendura ⇒ aborta; sem injeção; turno segue", async () => {

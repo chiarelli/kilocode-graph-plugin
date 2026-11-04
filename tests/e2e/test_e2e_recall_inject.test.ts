@@ -101,6 +101,13 @@ test("e2e: plugin boota com inject.enabled e injeta bloco de memória no turno",
         },
         inject: {
           enabled: true,
+          // Este teste prova SÓ o bloco de memória (1 part). Sem o pin abaixo, a
+          // precedência `options` > env > arquivo > default (`src/config.ts:678`)
+          // deixa um `KILOCODE_GRAPH_INJECT_CODE_ENABLED=true` HERDADO do processo
+          // host ligar a injeção de código e o turno passa a ter 2 blocos (3 parts).
+          // Medido: com a env do host do Kilo, o teste isolado falha igual em
+          // `parts.length`; com esta option explícita, passa.
+          code_enabled: false,
           max_memories: 5,
           memory_max_tokens: 2000,
           code_max_tokens: 2000,
