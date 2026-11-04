@@ -280,6 +280,10 @@ export interface InjectionResult {
   facts: number;
   /** Linhas do bloco (após colapso de texto idêntico). */
   lines: number;
+  /** Itens devolvidos pelo recall, antes do dedup do turno. */
+  received: number;
+  /** `received - facts`: itens que não chegaram ao bloco. */
+  dropped: number;
   /** Chars do bloco injetado. */
   chars: number;
   /** Latência do recall HTTP (ms). */
@@ -302,6 +306,8 @@ function recallOpts(cfg: RecallConfig, signal?: AbortSignal): RecallOpts {
  */
 export interface MemoryPrep {
   facts: Fact[];
+  /** Itens crus do recall (antes do filtro de `seen`) — base de `dropped`. */
+  received: number;
   recallMs: number;
 }
 
@@ -339,10 +345,11 @@ async function runRecall(
   return { result, recallMs };
 }
 
-/** Linha de observabilidade do turno (E7): recall_ms/facts/injected_chars. */
+/** Linha de observabilidade do turno (E7; campos de caminho desde a E9-S4). */
 export function logInjection(m: InjectionResult): void {
   log(
-    `inject recall_ms=${m.recallMs} facts=${m.facts} injected_chars=${m.chars}`,
+    `inject recall_ms=${m.recallMs} received=${m.received} facts=${m.facts} ` +
+      `lines=${m.lines} dropped=${m.dropped} injected_chars=${m.chars}`,
   );
 }
 
@@ -458,6 +465,9 @@ export class MemoryInjector {
    * checa "um bloco por turno", faz o recall e devolve os fatos **filtrados pelo
    * dedup** e cortados ao teto `maxMemories`. `null` ⇒ nada a preparar (turno já
    * injetou / teto zero). **Lança** o erro do client — o orquestrador decide.
+   *
+   * `received` é o tamanho cru de `result.facts`, medido ANTES do filtro de
+   * `seen`: é o denominador de `dropped`, que cobre dedup e corte por teto.
    */
   async prepare(turnoId: string, query: string): Promise<MemoryPrep | null> {
     if (!this.beginTurn(turnoId)) return null;
@@ -467,12 +477,13 @@ export class MemoryInjector {
       query,
       timeoutSignal(this.cfg),
     );
+    const received = result.facts.length;
     const fresh = dedupeByFactKey(
       result.facts.filter((f) => !this.seen.has(factKey(f))),
     );
     const facts = fresh.slice(0, Math.max(0, this.cfg.maxMemories));
     this.warnInvalidIds(facts);
-    return { facts, recallMs };
+    return { facts, received, recallMs };
   }
 
   /**
@@ -497,6 +508,8 @@ export class MemoryInjector {
       block,
       facts: facts.length,
       lines: groups.length,
+      received: prep.received,
+      dropped: prep.received - facts.length,
       chars: block.length,
       recallMs: prep.recallMs,
     };

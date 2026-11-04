@@ -537,6 +537,7 @@ test("collapsed_marks_both_uuids_seen: o `seen` do turno grava os DOIS uuids do 
   (injector as unknown as { injectedThisTurn: boolean }).injectedThisTurn = false;
   const again = await injector.prepare("t1", "q");
   assert.ok(again);
+  assert.equal(again.received, 2, "o recall devolve os dois itens de novo");
   assert.equal(again.facts.length, 0, "os dois uuids do grupo estão no seen");
 });
 
