@@ -63,11 +63,12 @@ function sanitizeFactText(text: string): string {
  * `invalid_at` não aparece (o recall só devolve vigentes). Fato sem `valid_at`
  * não mostra data.
  *
- * E8-S1: os marcadores de identidade vão no FIM da linha — `[id=<uuid>]` do fato
- * e `[ep=<uuid> +N]` do primeiro episódio. Ambos passam por `isValidUuid`
- * (forma `8-4-4-4-12`): um uuid torto degrada para a OMISSÃO do marcador, nunca
- * para um id que a tool devolveria vazio. A função é PURA — omitir não loga; o
- * aviso sai do injetor, que tem estado de turno (decisão 2).
+ * E8-S1/E9-S2: os marcadores de identidade vão no FIM da linha — `[id=<uuid>]` do
+ * fato e um `[ep=<uuid>]` por episódio **válido** (todos eles, na ordem do fio).
+ * Todos passam por `isValidUuid` (forma `8-4-4-4-12`): um uuid torto degrada para
+ * a OMISSÃO **daquele** marcador, nunca para um id que a tool devolveria vazio.
+ * A função é PURA — omitir não loga; o aviso sai do injetor, que tem estado de
+ * turno (decisão 2).
  */
 function formatFact(fact: Fact): string {
   const suffix = fact.valid_at
@@ -77,19 +78,42 @@ function formatFact(fact: Fact): string {
 }
 
 /**
+ * Episódios VÁLIDOS do fato, na ordem do fio, sem duplicata (E9-S2).
+ *
+ * - `episodes` ausente/null/vazio/não-lista ⇒ `[]`;
+ * - item não-string ou fora da forma 8-4-4-4-12 ⇒ descartado;
+ * - dedup preservando a primeira aparição;
+ * - NÃO reordena.
+ *
+ * Um episódio torto no meio (`episodes[2]`) não derruba os vizinhos válidos: a
+ * omissão é **por item de `episodes`**, nunca por "o primeiro".
+ */
+export function episodesOf(fact: Fact): string[] {
+  const eps = fact.episodes;
+  if (!Array.isArray(eps)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const ep of eps) {
+    if (!isValidUuid(ep) || seen.has(ep)) continue;
+    seen.add(ep);
+    out.push(ep);
+  }
+  return out;
+}
+
+/**
  * Marcadores `[id=…]` e `[ep=…]` de um fato, precedidos de espaço; `""` quando
  * nenhum é válido (a linha fica **byte-idêntica** à anterior — sem espaço
  * residual). Também decide, por campo, se houve degradação de forma, para o
  * injetor avisar uma vez por turno.
+ *
+ * E9-S2: um marcador por episódio válido — `+N` saiu do código. Um marcador que
+ * informa ausência sem oferecer caminho é pior que a ausência.
  */
 function identityMarkers(fact: Fact): string {
   const markers: string[] = [];
   if (isValidUuid(fact.uuid)) markers.push(`[id=${fact.uuid}]`);
-  const episodes = fact.episodes;
-  if (Array.isArray(episodes) && isValidUuid(episodes[0])) {
-    const extra = episodes.length - 1;
-    markers.push(extra > 0 ? `[ep=${episodes[0]} +${extra}]` : `[ep=${episodes[0]}]`);
-  }
+  for (const ep of episodesOf(fact)) markers.push(`[ep=${ep}]`);
   return markers.length > 0 ? ` ${markers.join(" ")}` : "";
 }
 
@@ -98,25 +122,29 @@ function identityMarkers(fact: Fact): string {
  * injetor loga uma vez por turno (decisão 2). Ausência (`undefined`/`null`/
  * `""`/lista vazia) é servidor antigo esperado: não conta.
  *
- * Conta o **item** (fato), não o campo: um fato com `uuid` E `episodes[0]`
- * tortos é UM item afetado, e o log diz "N item(ns)" — contar dois campos do
- * mesmo fato faria a mensagem mentir sobre quantos itens degradaram.
- * `episodes` presente mas que não é lista também é item afetado: o campo veio
- * no fio com forma fora do contrato, e degradar sem avisar é o que a decisão 2
- * proíbe.
+ * Conta o **item** (fato), não o campo: um fato com `uuid` E um episódio torto
+ * é UM item afetado, e o log diz "N item(ns)" — contar cada campo do mesmo fato
+ * faria a mensagem mentir sobre quantos itens degradaram. `episodes` presente
+ * mas que não é lista também é item afetado: o campo veio no fio com forma fora
+ * do contrato, e degradar sem avisar é o que a decisão 2 proíbe.
  */
 function invalidIdentityCount(facts: Fact[]): number {
   return facts.filter((f) => itemHasInvalidIdentity(f)).length;
 }
 
-/** O item tem alguma identidade presente porém malformada? */
+/**
+ * O item tem alguma identidade presente porém malformada?
+ *
+ * E9-S2: varre **todos** os episódios, não só o `[0]`. Com o `+N` fora, um
+ * episódio torto em índice ≥ 1 deixaria de ser avisado se o predicado olhasse
+ * só o primeiro — o aviso é o único sinal de que aquele marcador foi omitido.
+ */
 function itemHasInvalidIdentity(fact: Fact): boolean {
   if (presentButInvalid(fact.uuid)) return true;
   const episodes = fact.episodes;
   if (episodes === undefined || episodes === null) return false;
   if (!Array.isArray(episodes)) return true;
-  if (episodes.length === 0) return false;
-  return presentButInvalid(episodes[0]);
+  return episodes.some((ep) => presentButInvalid(ep));
 }
 
 /** Um valor existe no fio mas não é uuid válido (ausência não é anomalia). */
