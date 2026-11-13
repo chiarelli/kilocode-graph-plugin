@@ -1,6 +1,9 @@
 # RFC-005 — Episódios no RAG injetado e contexto do lote de ingestão
 
-**Status:** **aberto** — nenhuma implementação, nenhuma epic reservada.
+**Status:** **aberto — Parte 1 decidida e implementada; Parte 2 em aberto.**
+A §5.3 (texto de expansão + teto `INSTRUCTION_MAX_CHARS` 1000→1200) foi aprovada
+pelo dono em 2026-11-13 e está em `src/hooks/system.ts`. Nenhuma epic reservada:
+a Parte 2 (P5/P6) segue sem decisão.
 **Data:** 2026-11-13
 **Autor:** verificação empírica sobre o corpus real (`workspace`
 `kilocode-graph-plugin-b3527df0`, programa `hermes-agent`; `kilo.db` local e
@@ -288,14 +291,32 @@ passo *quando a pergunta for de dependência* ("o que usa isso", "onde está
 definido"). Se a pergunta é "o que foi decidido nesse turno", `episode-facts`
 basta e o `neighbors` só adiciona ruído.
 
-#### 5.3 O que muda na instrução (texto em `system.ts`, sem lógica nova)
+#### 5.3 **[DECIDIDO em 2026-11-13]** O que muda na instrução (texto em `system.ts`, sem lógica nova)
+
+> **Decisão do dono (2026-11-13):** **aprovado**. Adicionar o texto "Expanda quando
+> o fato for load-bearing …" ao parágrafo 2 de `expansionParagraph`, com a ordem
+> de tools da §5.2, e **subir `INSTRUCTION_MAX_CHARS` de 1000 para 1200**. A
+> P1-alt (§5.4) **não** foi aprovada: nenhuma chamada nova no hook.
+>
+> **Estado da implementação:** `src/hooks/system.ts` — `TRIGGER`,
+> `EPISODES_BUDGET`, linhas reordenadas em `expansionParagraph` (925 chars com
+> código, 804 sem); `INSTRUCTION_MAX_CHARS=1200`; pin migrado em
+> `tests/e8_s2.test.ts` (`assert.equal(…, 1200)`) e 4 testes novos fixam gatilho,
+> ordem, qualificadores e orçamento. Suíte: **37 pass** em `e8_s2.test.ts`.
+>
+> **Por que o teto subiu:** a redação aprovada mede 925 chars; sob o teto de 1000
+> restariam 75 chars, o que transformaria qualquer ajuste futuro de redação em
+> quebra de CI. O aumento custa no pior caso ~50 tokens/turno (300 vs 250) e não
+> toca `MAX_RESPONSE_TOKENS` (16000, limite de resposta do servidor). Registrado
+> como emenda nas specs [E8](../../specs/e8-stories.md) e
+> [E9](../../specs/e9-contrato-de-uso-das-tools-stories.md).
 
 A mudança é **editar constantes de texto** em `src/hooks/system.ts`
 (`expansionParagraph`). Isso é código, mas não é lógica: nenhum branch, nenhuma
 chamada, nenhum estado novo. `buildInstruction` continua pura e o hook continua
 síncrono de uma chamada só.
 
-**Parágrafo 2, texto proposto (validado contra os pins de `e8_s2.test.ts`):**
+**Parágrafo 2, texto aprovado e em produção:**
 
 ```text
 Expanda quando o fato for load-bearing e o bloco não cobrir; senão use o bloco.
@@ -320,16 +341,17 @@ As três decisões embutidas, e o porquê de cada uma:
    (5 uuids → 200, 6 uuids → 422, uuid malformado → 422). Sem essa linha o
    modelo descobre o teto apanhando.
 
-**Custo medido:** 925 chars com código (teto 1000), folga de **75**. Validado
-contra os 26 pins de `e8_s2.test.ts` (`toolLine` exige 1 linha por tool; cada
-linha cita os campos do contrato; P3 não pode citar tool): **0 falhas**.
-Sem tools de código o total cai para ~804. `instruction_mentions_next_cursor`
-e `instruction_cursor_mapping` continuam verdes porque `memory_neighbors` mantém
-`cursor de next_cursor`.
+**Custo medido:** 925 chars com código e 804 sem, contra o teto novo de **1200**
+(folga de **275**). Validado contra os pins de `e8_s2.test.ts` (`toolLine` exige
+1 linha por tool; cada linha cita os campos do contrato; P3 não pode citar tool):
+**0 falhas**. `instruction_mentions_next_cursor` e `instruction_cursor_mapping`
+continuam verdes porque `memory_neighbors` mantém `cursor de next_cursor`.
 
-**Risco:** a folga cai de 222 para 75 chars. Qualquer texto adicional depois
-disso exige subir `INSTRUCTION_MAX_CHARS` — que é contrato de teste
-(`e8_s2.test.ts:261`), não detalhe de implementação.
+**O teto:** era 1000 e foi para **1200** por decisão do dono, porque a folga de
+75 chars sob o teto antigo não permitia evoluir a redação sem quebrar o CI. O pin
+`assert.equal(INSTRUCTION_MAX_CHARS, 1200)` é contrato de teste
+(`tests/e8_s2.test.ts`), não detalhe de implementação — mexer nele exige decisão
+registrada, como esta.
 
 #### 5.4 P1-alt — (defensável, não recomendada) expandir o top-1 no hook
 
@@ -576,9 +598,10 @@ final (aceita corpo menor) ou descartar até o próximo `user` (perde a cauda da
 sessão)? A decisão de perda de lote do ADR-007 permite as duas; a segunda perde
 mais.
 
-**Q4.** A P1 cabe em `INSTRUCTION_MAX_CHARS=1000`? Hoje: 778 chars com código,
-657 sem; folga de 222. O texto de gatilho + ordem de expansão precisa ser
-escrito dentro dessa folga ou o teto sobe (e o teto é contrato de teste).
+**Q4.** ~~A P1 cabe em `INSTRUCTION_MAX_CHARS=1000`?~~ **RESOLVIDA (2026-11-13):**
+o teto subiu para **1200**. A redação medida é 925 com código e 804 sem, com 275
+chars de folga. Decisão do dono na aprovação da P1; emenda registrada nas specs
+E8 e E9.
 
 **Q5.** Vale re-medir o `+N` (fatos com >1 episódio)? A RFC-003 fixou **12,1%**
 (2026-10-30); a amostra de hoje dá **27/567 = 4,8%**. A diferença é corpus ou
@@ -637,6 +660,17 @@ de *sessão errada*.
 
 ## Histórico de revisão
 
+- **2026-11-13 — rev. 4 (decisão).** **Parte 1 aprovada e implementada.** O dono
+  aprovou a §5.3: texto de gatilho "Expanda quando o fato for load-bearing e o
+  bloco não cobrir; senão use o bloco", ordem `episode-facts` → `neighbors` (só
+  dependência) → `episodes` (só citação) → `recall`, e aviso de orçamento
+  (`6+ uuids` = 422). **`INSTRUCTION_MAX_CHARS` subiu de 1000 para 1200** por
+  decisão explícita, porque a redação mede 925 e a folga de 75 não permitia
+  evoluir o texto. Implementado em `src/hooks/system.ts` (`TRIGGER`,
+  `EPISODES_BUDGET`, linhas reordenadas), pin migrado e 4 testes novos em
+  `tests/e8_s2.test.ts` (37 pass, 0 fail). Emendas registradas em
+  `specs/e8-stories.md` e `specs/e9-contrato-de-uso-das-tools-stories.md`. Q4
+  resolvida. P1-alt (§5.4) **não** aprovada. Parte 2 (P5/P6) segue aberta.
 - **2026-11-13 — rev. 3.** P1 §5.3 virou **especificação executável**: o texto
   exato do parágrafo 2 (925 chars com código, folga 75) foi escrito e
   **validado contra os 26 pins de `e8_s2.test.ts` com 0 falhas**; o teto de 422

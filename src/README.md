@@ -188,7 +188,7 @@ function systemRuntimeFrom(config): SystemRuntime  // derivação pura da config
 // carrega o protocolo. Tools derivadas da config: memória com `mcp.enabled`;
 // código com `mcp.enabled` E `code_index.enabled` (pull ≠ push). `ingest`/
 // `code_sync` nunca. Efetiva só com `inject.enabled` e `mcp.enabled`; governada
-// por `inject.instruction_enabled` (default true). Teto ≤ 1000 chars.
+// por `inject.instruction_enabled` (default true). Teto ≤ 1200 chars.
 ```
 
 ### `hooks/messages.ts` (E2 + E3c — implementado)

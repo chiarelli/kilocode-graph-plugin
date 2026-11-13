@@ -670,8 +670,12 @@ Nada hardcoded no script (FR-303). **JSON** + env vars, precedência:
 > persistida em `.kilo/graph-config.json` (o CLI não lê flags de injeção).
 >
 > **Custo da instrução.** Reenviada a cada turno: o teto é contrato de teste
-> (`≤ 1000` chars, unidade `chars/4` do ADR-009; a redação final mede 707 com
-> código e 555 só com memória).
+> (`≤ 1200` chars desde 2026-11-13 — era 1000; unidade `chars/4` do ADR-009). A
+> redação com o gatilho de expansão da [RFC-005](rfc/005-episodios-no-rag-e-contexto-de-lote.md)
+> mede **925** com código e **804** só com memória (~232 e ~201 tokens). O teto
+> subiu porque a folga de 75 chars sob 1000 não permitia evoluir o texto sem
+> quebrar o CI; não confundir com `MAX_RESPONSE_TOKENS=16000`, que é limite de
+> resposta do servidor, não do texto de sistema.
 >
 > **Clamp do `max_tokens` (D8) — vale para os DOIS tetos.** Um valor acima do teto interno do servidor
 > (16000, `MAX_RESPONSE_TOKENS` — acima dele o memtier responde **422**) é
