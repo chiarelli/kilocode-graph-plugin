@@ -20,8 +20,13 @@ import {
   type MemtierClient,
 } from "../client.ts";
 import { debug, log, logFatal } from "../logger.ts";
-import { buildBatch, shouldSend } from "./batch.ts";
-import { IngestReadError, readBatch, type SqliteBackend } from "./db.ts";
+import { buildBatch } from "./batch.ts";
+import {
+  IngestReadError,
+  isExhausted,
+  readTurn,
+  type SqliteBackend,
+} from "./db.ts";
 import {
   hasSentBatch,
   loadState,
@@ -69,12 +74,15 @@ function resetClass(reason: string): string {
 const wsMutex = new Map<string, Promise<void>>();
 
 /**
- * Sessões com um dreno (`session.idle`) **pedido** enquanto outra passada
- * segurava a trava. Consumido por quem detém a trava (não descartado) — garante
- * que o resto seja drenado mesmo se o `session.idle` chegar no meio de uma
- * passada de `message.updated` (decisão 4; achado da revisão adversarial).
+ * Drenos (`session.idle`) **pedidos** enquanto outra passada segurava a trava.
+ * Consumido por quem detém a trava (não descartado) — garante que o resto seja
+ * drenado mesmo se o `session.idle` chegar no meio de uma passada de
+ * `message.updated` (decisão 4; achado da revisão adversarial).
+ *
+ * Chave `${statePath}\0${sessionId}`: o mesmo `sessionId` em workspaces
+ * distintos é outro pedido (o arquivo de estado é do workspace).
  */
-const pendingDrain = new Set<string>();
+const pendingDrain = new Map<string, { closedByAge: boolean }>();
 
 async function withWorkspaceLock<T>(path: string, fn: () => Promise<T>): Promise<T> {
   const prev = wsMutex.get(path) ?? Promise.resolve();
@@ -107,8 +115,12 @@ export interface IngestRuntime {
 export interface IngestOutcome {
   /** `true` quando um lote foi enviado e aceito (202). */
   sent: boolean;
-  /** Linhas lidas do banco nesta passada (decide o limiar). */
+  /** Linhas lidas do banco nesta passada (métrica; NÃO é condição de parada). */
   rows: number;
+  /** `true` = não há mais linha após o cursor (fim da sessão). */
+  exhausted?: boolean;
+  /** `true` = a fatia fechou; o laço pode continuar drenando. */
+  closed?: boolean;
   hash?: string;
   jobId?: string;
   msgs?: number;
@@ -177,35 +189,67 @@ export async function ingestOnce(
     log(`ingest: estado resetado (${reason}); cursor reinicia session=${sessionId}`);
   });
   const prev = state.sessions[sessionId] ?? { last_ts: 0, last_id: "" };
-  const { messages, last, rows } = readBatch(
+  // Defesa local: `batch_size` inválido não pode virar "sem teto" (um turno de
+  // 261 mensagens sairia num episódio só). A config já aplica o default; este
+  // guard cobre um `IngestRuntime` construído à mão.
+  const maxMessages = Number.isFinite(rt.cfg.batch_size) && rt.cfg.batch_size > 0
+    ? Math.floor(rt.cfg.batch_size)
+    : 60;
+  const turn = readTurn(
     backend,
     sessionId,
     prev,
-    rt.cfg.batch_size,
+    {
+      maxMessages,
+      // Teto de bytes entra na S7c (§10 da spec); por ora só o teto lógico.
+      maxBytes: 0,
+      // O dreno (`session.idle`/CLI) fecha o turno aberto; `message.updated`
+      // não — ele espera a fronteira (S7d fixa a matriz completa).
+      closedByAge: drainAll,
+    },
     // Linha "veneno" (`data` não-JSON): avança o cursor (é irrecuperável), mas
     // deixa rastro — nunca silenciosa (revisão adversarial da E4-S1).
     (msgId) => log(`ingest: linha ilegível ignorada id=${msgId} session=${sessionId}`),
   );
+  const { messages, last, rows } = turn;
 
+  // Terminação = query após o cursor vazia (decisão 12). Melhor-esforço: uma
+  // falha transitória **nesta** consulta não pode descartar um lote já pronto,
+  // então o erro degrada para "não esgotado" e o próximo gatilho reavalia.
+  let exhausted = false;
+  try {
+    exhausted = isExhausted(backend, sessionId, last ?? prev);
+  } catch (err) {
+    if (!(err instanceof IngestReadError)) throw err;
+    debug(`ingest: não foi possível verificar fim da sessão session=${sessionId}`);
+  }
   if (rows === 0) {
     debug(`ingest: sem pendências session=${sessionId}`);
-    return { sent: false, rows: 0, cursorAdvanced: false };
+    return {
+      sent: false,
+      rows: 0,
+      cursorAdvanced: false,
+      exhausted,
+      closed: true,
+    };
   }
-  // O limiar só barra o gatilho que NÃO drena (`message.updated`). No
-  // `session.idle`, o resto abaixo do limiar é enviado — é o que corrige o
-  // defeito do antecessor ("concluído" com resto < lote ⇒ mensagens presas para
-  // sempre; ADR-007 D-3).
-  if (!drainAll && !shouldSend(rows, rt.cfg.batch_size)) {
+  // Sem limiar por linhas (decisão 1): quem decide enviar é o turno estar
+  // **fechado** (fronteira, teto, `drainAll`/idade). Turno aberto não sai em
+  // `message.updated` e o laço para nele.
+  if (!turn.closed) {
     debug(
-      `ingest: pendentes=${rows} < batch=${rt.cfg.batch_size} ` +
-        `session=${sessionId}; aguardando`,
+      `ingest: turno aberto rows=${rows} session=${sessionId}; aguardando fecho`,
     );
-    return { sent: false, rows, cursorAdvanced: false };
+    return {
+      sent: false,
+      rows,
+      cursorAdvanced: false,
+      exhausted,
+      closed: false,
+    };
   }
-
-  // Lote cheio de LINHAS, mas nenhuma com texto: não há episódio a ingerir.
-  // Avança o cursor (senão o limiar travaria) e segue — o `body` não pode ser
-  // vazio (`min_length=1` no memtier).
+  // Nada com conteúdo na fatia: só há cauda/linhas ilegíveis. O cursor avança
+  // sobre o que foi escaneado (senão trava); o `body` não pode ser vazio.
   if (messages.length === 0) {
     if (last) {
       setCursor(state, sessionId, last);
@@ -216,7 +260,13 @@ export async function ingestOnce(
       log(`ingest: ${rows} linhas sem id/ts válidos session=${sessionId}`);
     }
     debug(`ingest: lote de ${rows} linhas sem texto session=${sessionId}`);
-    return { sent: false, rows, cursorAdvanced: last !== null };
+    return {
+      sent: false,
+      rows,
+      cursorAdvanced: last !== null,
+      exhausted,
+      closed: turn.closed,
+    };
   }
 
   const batch = buildBatch(messages);
@@ -226,7 +276,14 @@ export async function ingestOnce(
       saveState(rt.statePath, state);
     }
     debug(`ingest: lote ${batch.hash} já enviado (dedup) session=${sessionId}`);
-    return { sent: false, rows, hash: batch.hash, cursorAdvanced: last !== null };
+    return {
+      sent: false,
+      rows,
+      hash: batch.hash,
+      cursorAdvanced: last !== null,
+      exhausted,
+      closed: turn.closed,
+    };
   }
 
   const res = await rt.client.ingest(batch.body, batch.referenceTime);
@@ -262,6 +319,8 @@ export async function ingestOnce(
     jobId: res.job_id,
     msgs: messages.length,
     cursorAdvanced: true,
+    exhausted,
+    closed: turn.closed,
   };
 }
 
@@ -291,9 +350,10 @@ export async function runIngest(
   // senão o resto < lote fica preso até o próximo evento (fere a decisão 4). O
   // pedido de dreno é **consolidado** (`pendingDrain`), não perdido: quem segura
   // a trava o absorve ao terminar.
+  const drainKey = `${rt.statePath}\0${sessionId}`;
   if (rt.lock.has(sessionId)) {
     if (drainAll) {
-      pendingDrain.add(sessionId);
+      pendingDrain.set(drainKey, { closedByAge: true });
       debug(`ingest: dreno pendente registrado session=${sessionId}`);
     } else {
       debug(`ingest: execução concorrente ignorada session=${sessionId}`);
@@ -312,17 +372,23 @@ export async function runIngest(
         ingestOnce(rt, backend, sessionId, drain),
       );
       outcomes.push(outcome);
-      if (!drain) {
-        // Consome um dreno pedido por um `session.idle` que chegou durante esta
-        // passada — uma vez só, sem laço extra.
-        if (pendingDrain.delete(sessionId)) {
-          drain = true;
-          continue;
-        }
+      // Dreno pedido por um `session.idle`/timer durante esta passada: é
+      // **absorvido** (nunca descartado) e o pedido roda já com a semântica de
+      // dreno (`closedByAge`), antes de qualquer condição de parada. Quando a
+      // passada corrente já é dreno, o pedido está satisfeito (a entrada é
+      // removida para o `Map` não crescer).
+      const pending = pendingDrain.delete(drainKey);
+      if (pending && !drain) {
+        drain = true;
+        continue;
+      }
+      if (!drain && !outcome.closed) {
+        // `message.updated`: envia enquanto a fatia **fechar** e para na
+        // primeira fatia de turno aberto (decisão do laço, S7c).
         return outcomes;
       }
-      // Nada pendente ⇒ drenou (o resto, se havia, saiu no lote anterior).
-      if (outcome.rows === 0) {
+      if (outcome.exhausted) {
+        // Terminação: a query após o cursor voltou vazia (decisão 12).
         debug(`ingest: drenado session=${sessionId}`);
         return outcomes;
       }

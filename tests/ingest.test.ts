@@ -29,10 +29,12 @@ import {
   DEFAULT_DB_PATH,
   defaultDbPath,
   fakeBackend,
+  isExhausted,
   IngestReadError,
   listWorkspaceSessions,
   lookupSessionScope,
   readBatch,
+  readTurn,
   resolveRuntimeDbPath,
   sessionBelongsToWorkspace,
   type DbRow,
@@ -75,6 +77,22 @@ function makeBackend(msgs: FakeMsg[]): SqliteBackend {
   return fakeBackend((sql: string, params: unknown[]): DbRow[] => {
     if (sql.includes("FROM message")) {
       const [sid, ts, ts2, id, limit] = params as [string, number, number, string, number];
+      // Lookup reverso do abridor (findTurnOpener/migração): `<=` cursor DESC.
+      if (sql.includes("time_created < ?")) {
+        return msgs
+          .filter(
+            (m) =>
+              m.session_id === sid &&
+              (m.time_created < ts || (m.time_created === ts2 && m.id <= id)),
+          )
+          .sort((a, b) => b.time_created - a.time_created || (a.id < b.id ? 1 : -1))
+          .slice(0, limit)
+          .map((m) => ({
+            id: m.id,
+            time_created: m.time_created,
+            data: JSON.stringify({ role: m.role, mode: m.mode }),
+          }));
+      }
       return msgs
         .filter(
           (m) =>
@@ -114,6 +132,84 @@ function genMsgs(n: number, startTs = 1000): FakeMsg[] {
     });
   }
   return out;
+}
+
+/**
+ * Descritor de turno (E4-S7e). A fixture 1:1 `genMsgs` cria um mundo que não
+ * existe (o corpus real é ~8,6:1 e o turno p50 tem 4 mensagens de conteúdo);
+ * `genTurns` descreve turnos reais: abridor, réplicas de assistant, linhas sem
+ * conteúdo e `user` silencioso.
+ */
+interface TurnSpec {
+  /** Texto (ou tamanho) do `user` abridor. `null` = turno sem abridor. */
+  opener: { text?: string; bytes?: number } | null;
+  /** Réplicas de `assistant` no turno, com texto de `bytes` cada. */
+  assistants?: { count: number; bytes?: number }[];
+  /** Linhas sem conteúdo (tool/reasoning) nas posições declaradas. */
+  nonContent?: { count: number; role?: "assistant" | "user"; mode?: string }[];
+  /** `user` sem texto (não abre turno). */
+  silentUser?: boolean;
+}
+
+/**
+ * Texto de exatamente `bytes` bytes UTF-8 (ASCII ⇒ 1 byte por char), com um
+ * prefixo único `#n ` — o corpus real tem mensagens distintas; texto repetido
+ * colidiria no hash de conteúdo (o que a S7b corrige).
+ */
+function textOfBytes(bytes: number, seed = 0): string {
+  const prefix = `#${seed} `;
+  const pad = Math.max(0, bytes - prefix.length);
+  return `${prefix}${"x".repeat(pad)}`.slice(0, Math.max(bytes, prefix.length));
+}
+
+/**
+ * Gera as linhas de `message` a partir de descritores de turno **e** a
+ * expectativa calculada (nº de turnos e de episódios com o cap default 60),
+ * para o teste comparar contra o resultado sem repetir a lógica de split.
+ */
+function genTurns(specs: TurnSpec[], startTs = 1000): {
+  rows: FakeMsg[];
+  expected: { turns: number; episodes: number; contentMsgs: number };
+} {
+  const rows: FakeMsg[] = [];
+  let ts = startTs;
+  let turns = 0;
+  let episodes = 0;
+  let contentMsgs = 0;
+  const push = (role: "user" | "assistant", texts: string[], mode?: string): void => {
+    rows.push({
+      id: `msg_${String(rows.length).padStart(3, "0")}`,
+      session_id: "ses_a",
+      time_created: ts++,
+      role,
+      texts,
+      mode,
+    });
+  };
+  const CAP_MESSAGES = 60;
+  for (const spec of specs) {
+    let content = 0;
+    if (spec.opener) {
+      push("user", [spec.opener.text ?? textOfBytes(spec.opener.bytes ?? 8, rows.length)]);
+      content++;
+      turns += 1;
+    } else {
+      turns += 1; // turno sem cabeçalho (sessão começa com assistant)
+    }
+    if (spec.silentUser) push("user", []);
+    for (const a of spec.assistants ?? []) {
+      for (let i = 0; i < a.count; i++) {
+        push("assistant", [textOfBytes(a.bytes ?? 8, rows.length)]);
+        content++;
+      }
+    }
+    for (const n of spec.nonContent ?? []) {
+      for (let i = 0; i < n.count; i++) push(n.role ?? "assistant", [], n.mode);
+    }
+    contentMsgs += content;
+    episodes += Math.max(1, Math.ceil(content / CAP_MESSAGES));
+  }
+  return { rows, expected: { turns, episodes, contentMsgs } };
 }
 
 function tmpState(): { dir: string; statePath: string; cleanup: () => void } {
@@ -409,22 +505,27 @@ test("state_has_sent: membership do hash", () => {
 // routine.ts
 // ---------------------------------------------------------------------------
 
-test("ingest_once_sends_at_threshold: lote cheio ⇒ envia, grava hash e avança cursor", async () => {
+test("s7d_frontier_sends: 2 turnos, message.updated ⇒ envia o 1º turno e para no aberto", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    const backend = makeBackend(genMsgs(20, 1000));
+    const { rows } = genTurns([
+      { opener: { text: "pedido 1" }, assistants: [{ count: 2 }] },
+      { opener: { text: "pedido 2" }, assistants: [{ count: 2 }] },
+    ]);
+    const backend = makeBackend(rows);
     const { client, calls } = stubClient(async () => ({ job_id: "job_1", status: "queued" }));
-    const outcome = await ingestOnce(rt(statePath, client), backend, "ses_a");
+    const outcome = await ingestOnce(rt(statePath, client), backend, "ses_a", false);
 
     assert.equal(outcome.sent, true);
-    assert.equal(outcome.msgs, 20);
+    assert.equal(outcome.msgs, 3);
     assert.equal(calls.length, 1);
-    assert.match(calls[0]!.body, /^user: texto 0\n\nassistant: texto 1/);
-    // reference_time = mensagem mais atual (time_created 1019).
-    assert.equal(calls[0]!.referenceTime, new Date(1019).toISOString());
+    // O corpo começa na âncora do turno (decisão 5).
+    assert.match(calls[0]!.body, /^user: pedido 1/);
+    assert.equal(calls[0]!.referenceTime, new Date(1002).toISOString());
 
     const st = loadState(statePath);
-    assert.deepEqual(st.sessions.ses_a, { last_ts: 1019, last_id: "msg_019" });
+    // O cursor para na última linha do 1º turno: o `user` do 2º sobrevive.
+    assert.deepEqual(st.sessions.ses_a, { last_ts: 1002, last_id: "msg_002" });
     assert.equal(st.sentBatchHashes.length, 1);
     assert.equal(st.sentBatchHashes[0], outcome.hash);
   } finally {
@@ -432,16 +533,17 @@ test("ingest_once_sends_at_threshold: lote cheio ⇒ envia, grava hash e avança
   }
 });
 
-test("ingest_once_below_threshold: pendentes < batch ⇒ NÃO envia e NÃO avança o cursor", async () => {
+test("s7d_no_threshold_open_turn: turno aberto ⇒ NÃO envia; closed = false", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    const backend = makeBackend(genMsgs(5, 1000));
+    const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]);
+    const backend = makeBackend(rows);
     const { client, calls } = stubClient(async () => ({ job_id: "j" }));
-    const outcome = await ingestOnce(rt(statePath, client), backend, "ses_a");
+    const outcome = await ingestOnce(rt(statePath, client), backend, "ses_a", false);
     assert.equal(outcome.sent, false);
-    assert.equal(outcome.rows, 5);
+    assert.equal(outcome.closed, false);
     assert.equal(calls.length, 0);
-    // Nada persistido: o cursor continua no início.
+    // Nada persistido: o cursor continua no início (o turno pode crescer).
     assert.deepEqual(loadState(statePath).sessions, {});
   } finally {
     cleanup();
@@ -451,24 +553,24 @@ test("ingest_once_below_threshold: pendentes < batch ⇒ NÃO envia e NÃO avan�
 test("ingest_once_dedup: lote já enviado (hash no estado) ⇒ não reenvia, mas avança o cursor", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    const msgs = genMsgs(20, 1000);
-    const backend = makeBackend(msgs);
+    const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]);
+    const backend = makeBackend(rows);
     const hash = batchHash(
-      msgs.map((m, i) => ({
+      rows.map((m, i) => ({
         id: m.id,
         role: m.role,
-        content: `texto ${i}`,
+        content: m.texts![0] ?? `texto ${i}`,
         time_created: m.time_created,
       })),
     );
     saveState(statePath, { sessions: {}, sentBatchHashes: [hash] });
     const { client, calls } = stubClient(async () => ({ job_id: "j" }));
-    const outcome = await ingestOnce(rt(statePath, client), backend, "ses_a");
+    const outcome = await ingestOnce(rt(statePath, client), backend, "ses_a", true);
     assert.equal(outcome.sent, false);
     assert.equal(calls.length, 0);
     assert.deepEqual(loadState(statePath).sessions.ses_a, {
-      last_ts: 1019,
-      last_id: "msg_019",
+      last_ts: 1002,
+      last_id: "msg_002",
     });
   } finally {
     cleanup();
@@ -478,11 +580,11 @@ test("ingest_once_dedup: lote já enviado (hash no estado) ⇒ não reenvia, mas
 test("ingest_once_client_error: erro do client propaga; cursor NÃO avança", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    const backend = makeBackend(genMsgs(20, 1000));
+    const backend = makeBackend(genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]).rows);
     const { client } = stubClient(async () => {
       throw new MemtierHttpError(500, "boom");
     });
-    await assert.rejects(() => ingestOnce(rt(statePath, client), backend, "ses_a"));
+    await assert.rejects(() => ingestOnce(rt(statePath, client), backend, "ses_a", true));
     const st = loadState(statePath);
     assert.deepEqual(st.sessions, {});
     assert.deepEqual(st.sentBatchHashes, []);
@@ -491,14 +593,15 @@ test("ingest_once_client_error: erro do client propaga; cursor NÃO avança", as
   }
 });
 
-test("ingest_once_empty_text: lote cheio sem texto ⇒ não envia, avança o cursor", async () => {
+test("ingest_once_empty_text: turno sem conteúdo ⇒ não envia, avança o cursor", async () => {
   const { statePath, cleanup } = tmpState();
   try {
     const backend = makeBackend(genMsgs(20, 1000).map((m) => ({ ...m, texts: [] })));
     const { client, calls } = stubClient(async () => ({ job_id: "j" }));
-    const outcome = await ingestOnce(rt(statePath, client), backend, "ses_a");
+    const outcome = await ingestOnce(rt(statePath, client), backend, "ses_a", true);
     assert.equal(outcome.sent, false);
     assert.equal(calls.length, 0);
+    // A cauda sem conteúdo é consumível (decisão 6) — o cursor avança nela.
     assert.deepEqual(loadState(statePath).sessions.ses_a, {
       last_ts: 1019,
       last_id: "msg_019",
@@ -541,7 +644,7 @@ test("run_ingest_never_throws: falha do client vira log, sem exceção", async (
 test("run_ingest_lock: chamadas concorrentes na mesma sessão ⇒ uma execução", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    const backend = makeBackend(genMsgs(20, 1000));
+    const backend = makeBackend(genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]).rows);
     let inFlight = 0;
     let maxInFlight = 0;
     let count = 0;
@@ -555,9 +658,9 @@ test("run_ingest_lock: chamadas concorrentes na mesma sessão ⇒ uma execução
     });
     const runtime = rt(statePath, client);
     await Promise.all([
-      runIngest(runtime, backend, "ses_a"),
-      runIngest(runtime, backend, "ses_a"),
-      runIngest(runtime, backend, "ses_a"),
+      runIngest(runtime, backend, "ses_a", true),
+      runIngest(runtime, backend, "ses_a", true),
+      runIngest(runtime, backend, "ses_a", true),
     ]);
     assert.equal(count, 1, "só uma passada deve enviar");
     assert.equal(maxInFlight, 1);
@@ -608,11 +711,16 @@ test("hook_message_updated: acorda a rotina em background (não bloqueia) e inge
   try {
     const { client, calls } = stubClient(async () => ({ job_id: "job_9", status: "queued" }));
     const hooks = ingestHook({
-      cfg: { enabled: true, batch_size: 20, max_hashes: 5000 },
+      cfg: { enabled: true, batch_size: 60, max_hashes: 5000 },
       dbPath: "ignored",
       statePath,
       client,
-      backend: makeBackend(genMsgs(20, 1000)),
+      backend: makeBackend(
+        genTurns([
+          { opener: { text: "pedido 1" }, assistants: [{ count: 2 }] },
+          { opener: { text: "pedido 2" }, assistants: [{ count: 2 }] },
+        ]).rows,
+      ),
     });
     await hooks.event({
       event: { type: "message.updated", properties: { info: { sessionID: "ses_a" } } },
@@ -624,7 +732,7 @@ test("hook_message_updated: acorda a rotina em background (não bloqueia) e inge
       } catch {
         return false;
       }
-    });
+    }, 5000);
     assert.equal(calls.length, 1);
   } finally {
     cleanup();
@@ -848,21 +956,26 @@ test("s2_poison_row_logged: linha com `data` não-JSON avança mas deixa rastro"
 test("s2_restart_no_resend: estado em disco ⇒ novo runtime NÃO reenvia o já enviado", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    const backend = makeBackend(genMsgs(20, 1000));
+    // Dois turnos: o dreno fecha o 1º (fronteira) e o 2º (closedByAge).
+    const backend = makeBackend(
+      genTurns([
+        { opener: { text: "pedido 1" }, assistants: [{ count: 2 }] },
+        { opener: { text: "pedido 2" }, assistants: [{ count: 2 }] },
+      ]).rows,
+    );
     const first = stubClient(async () => ({ job_id: "j1" }));
-    const firstOutcome = await ingestOnce(rt(statePath, first.client), backend, "ses_a");
-    assert.equal(firstOutcome.sent, true);
-    assert.equal(first.calls.length, 1);
+    const firstOutcome = await runIngest(rt(statePath, first.client), backend, "ses_a", true);
+    assert.equal(firstOutcome.filter((o) => o.sent).length, 2);
+    assert.equal(first.calls.length, 2);
 
     // Simula RESTART: runtime e trava novos, MESMO arquivo de estado. O cursor
-    // já cobriu as 20 mensagens ⇒ nenhum pendente ⇒ nenhum envio.
+    // já cobriu tudo ⇒ nenhum pendente ⇒ nenhum envio.
     const second = stubClient(async () => ({ job_id: "j2" }));
-    const secondOutcome = await runIngest(rt(statePath, second.client), backend, "ses_a");
-    void secondOutcome;
+    await runIngest(rt(statePath, second.client), backend, "ses_a", true);
     assert.equal(second.calls.length, 0, "restart não pode reenviar o lote já aceito");
 
-    // E mesmo reenviando um gatilho abaixo do limiar, nada sai.
-    await runIngest(rt(statePath, second.client), backend, "ses_a");
+    // E mesmo reenviando um gatilho de dreno, nada sai.
+    await runIngest(rt(statePath, second.client), backend, "ses_a", true);
     assert.equal(second.calls.length, 0);
   } finally {
     cleanup();
@@ -872,7 +985,7 @@ test("s2_restart_no_resend: estado em disco ⇒ novo runtime NÃO reenvia o já 
 test("s2_hash_recorded_only_after_accept: falha do envio não grava hash (retry possível)", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    const backend = makeBackend(genMsgs(20, 1000));
+    const backend = makeBackend(genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]).rows);
     let fail = true;
     const calls: string[] = [];
     const client = {
@@ -882,13 +995,13 @@ test("s2_hash_recorded_only_after_accept: falha do envio não grava hash (retry 
         return { job_id: "j" };
       },
     };
-    await assert.doesNotReject(() => runIngest(rt(statePath, client), backend, "ses_a"));
+    await assert.doesNotReject(() => runIngest(rt(statePath, client), backend, "ses_a", true));
     assert.equal(calls.length, 1);
     // Nada persistido: sem hash e sem cursor ⇒ o próximo gatilho relê e reenvia.
     assert.deepEqual(loadState(statePath), emptyState());
 
     fail = false;
-    await runIngest(rt(statePath, client), backend, "ses_a");
+    await runIngest(rt(statePath, client), backend, "ses_a", true);
     assert.equal(calls.length, 2, "após o 202 o mesmo lote é reenviado (nada foi gravado)");
     const st = loadState(statePath);
     assert.equal(st.sentBatchHashes.length, 1, "hash gravado só após o aceite");
@@ -1028,13 +1141,15 @@ test("adv_l3_log_emitted: o reset do estado é emitido pela rotina (uma vez por 
 test("adv_l2_cap_wired_through_routine: max_hashes da config limita o estado em produção", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    // 63 pendentes, lote=20, teto=2 ⇒ o dreno manda 4 lotes, mas o arquivo de
-    // estado guarda só os 2 hashes mais recentes (FIFO aplicado pela ROTINA, não
-    // só pela função pura — prova o encanamento config→rotina).
-    const backend = makeBackend(genMsgs(63, 1000));
+    // Um turno de 63 mensagens de conteúdo, teto=20, max_hashes=2 ⇒ o dreno
+    // manda 4 fatias, mas o arquivo guarda só os 2 hashes mais recentes (FIFO
+    // aplicado pela ROTINA, não só pela função pura — prova o encanamento).
+    const backend = makeBackend(
+      genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 62 }] }]).rows,
+    );
     const { client, calls } = stubClient(async () => ({ job_id: "j" }));
-    await runIngest(rt(statePath, client, { max_hashes: 2 }), backend, "ses_a", true);
-    assert.equal(calls.length, 4, "4 lotes enviados");
+    await runIngest(rt(statePath, client, { max_hashes: 2, batch_size: 20 }), backend, "ses_a", true);
+    assert.equal(calls.length, 4, "4 fatias enviadas");
     const st = loadState(statePath);
     assert.equal(st.sentBatchHashes.length, 2, "estado limitado pelo teto da config");
     assert.equal(st.sentBatches!.length, 2, "a auditoria respeita o mesmo teto");
@@ -1117,9 +1232,12 @@ test("adv_null_timestamp_not_epoch_zero: time_created NULL não vira 1970", () =
 test("adv_dropped_idle_drain_is_coalesced: idle durante passada não descarta o dreno", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    // 7 pendentes, lote=5: o `message.updated` (single-pass) envia 1 lote de 5 e
-    // fica PRESO no envio (holding a trava) enquanto o `session.idle` chega.
-    const backend = makeBackend(genMsgs(7, 1000));
+    // Um turno de 7 mensagens de conteúdo com teto 5: o `message.updated` envia
+    // a 1ª fatia e fica PRESO no envio (segurando a trava) enquanto o
+    // `session.idle` chega.
+    const backend = makeBackend(
+      genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 6 }] }]).rows,
+    );
     let release!: () => void;
     const gate = new Promise<void>((r) => {
       release = r;
@@ -1141,7 +1259,7 @@ test("adv_dropped_idle_drain_is_coalesced: idle durante passada não descarta o 
     await idle; // retorna cedo (trava tomada), mas sinalizou o dreno
     release();
     await single; // o detentor da trava absorve o dreno pedido
-    // O dreno consolidado envia o resto (2) — total 2 lotes.
+    // O dreno consolidado envia o resto (2) — total 2 fatias.
     assert.equal(calls.length, 2, "o idle consolidado drena o resto (não é descartado)");
     assert.equal(loadState(statePath).sessions.ses_a!.last_id, "msg_006");
   } finally {
@@ -1152,15 +1270,17 @@ test("adv_dropped_idle_drain_is_coalesced: idle durante passada não descarta o 
 test("adv_cross_session_state_not_lost: duas sessões concorrentes não se sobrescrevem", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    const backendA = makeBackend(genMsgs(20, 1000));
+    const backendA = makeBackend(
+      genTurns([{ opener: { text: "pedido a" }, assistants: [{ count: 2 }] }]).rows,
+    );
     const backendB = fakeBackend((sql: string, params: unknown[]): DbRow[] => {
       if (sql.includes("FROM message")) {
         const [sid, ts, ts2, id, limit] = params as [string, number, number, string, number];
-        return Array.from({ length: 20 }, (_, i) => ({
+        return Array.from({ length: 3 }, (_, i) => ({
           id: `b_${String(i).padStart(3, "0")}`,
           session_id: sid,
           time_created: 2000 + i,
-          data: JSON.stringify({ role: "user" }),
+          data: JSON.stringify({ role: i === 0 ? "user" : "assistant" }),
         }))
           .filter((m) => m.time_created > ts || (m.time_created === ts2 && m.id > id))
           .slice(0, limit);
@@ -1331,29 +1451,34 @@ async function drain(
   return calls.map((c) => c.body);
 }
 
-test("s3_owner_example_63_20: 63 pendentes ⇒ 3 lotes de 20 + 1 de 3 (exemplo do dono)", async () => {
+test("s3_owner_example_63_20: turno de 63 msgs com teto 20 ⇒ 3 fatias de 20 + 1 de 3", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    const backend = makeBackend(genMsgs(63, 1000));
+    // Um TURNO de 63 mensagens de conteúdo (o exemplo do dono, agora por turno).
+    const backend = makeBackend(
+      genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 62 }] }]).rows,
+    );
     const bodies = await drain(statePath, backend, 20);
-    assert.equal(bodies.length, 4, "3 lotes cheios + 1 resto");
+    assert.equal(bodies.length, 4, "3 fatias cheias + 1 resto");
     assert.equal(bodies[0]!.split("\n\n").length, 20);
     assert.equal(bodies[1]!.split("\n\n").length, 20);
-    assert.equal(bodies[2]!.split("\n\n").length, 20);
-    assert.equal(bodies[3]!.split("\n\n").length, 3, "o último lote leva o resto");
-    // Cursor final cobriu as 63 ⇒ próxima passada não tem pendentes.
+    // Continuação: o cabeçalho do turno entra no topo da 2ª/3ª fatias (S7c
+    // fixa o cabeçalho; aqui a contagem inclui a linha do abridor).
+    assert.equal(bodies[3]!.split("\n\n").at(-1), "assistant: #62 xxxx");
     const st = loadState(statePath);
-    assert.equal(st.sessions.ses_a!.last_id, "msg_062");
+    assert.equal(st.sessions.ses_a!.last_id, "msg_062", "cursor cobriu as 63");
     assert.equal(st.sentBatchHashes.length, 4);
   } finally {
     cleanup();
   }
 });
 
-test("s3_remainder_5: 5 pendentes ⇒ 1 lote de 5 (não fica preso abaixo do limiar)", async () => {
+test("s3_remainder_5: turno de 5 msgs ⇒ 1 fatia de 5 (não fica preso abaixo do limiar)", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    const backend = makeBackend(genMsgs(5, 1000));
+    const backend = makeBackend(
+      genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 4 }] }]).rows,
+    );
     const bodies = await drain(statePath, backend, 20);
     assert.equal(bodies.length, 1);
     assert.equal(bodies[0]!.split("\n\n").length, 5);
@@ -1377,18 +1502,20 @@ test("s3_zero_pendentes: nada pendente ⇒ não dispara (nem envia)", async () =
   }
 });
 
-test("s3_trigger_difference: message.updated NÃO envia abaixo do limiar; session.idle envia", async () => {
+test("s3_trigger_difference: turno aberto NÃO sai em message.updated; session.idle envia", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    const backend = makeBackend(genMsgs(5, 1000));
+    const backend = makeBackend(
+      genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 4 }] }]).rows,
+    );
     const updated = stubClient(async () => ({ job_id: "j" }));
     const o1 = await ingestOnce(rt(statePath, updated.client), backend, "ses_a", false);
-    assert.equal(o1.sent, false, "message.updated abaixo do limiar não envia");
+    assert.equal(o1.sent, false, "turno aberto não é enviado por message.updated");
     assert.equal(updated.calls.length, 0);
 
     const idle = stubClient(async () => ({ job_id: "j" }));
     await runIngest(rt(statePath, idle.client), backend, "ses_a", true);
-    assert.equal(idle.calls.length, 1, "session.idle drena o resto");
+    assert.equal(idle.calls.length, 1, "session.idle drena o turno aberto");
   } finally {
     cleanup();
   }
@@ -1397,7 +1524,9 @@ test("s3_trigger_difference: message.updated NÃO envia abaixo do limiar; sessio
 test("s3_drain_cursor_concurrent: dois drenos concorrentes não corrompem o cursor", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    const backend = makeBackend(genMsgs(63, 1000));
+    const backend = makeBackend(
+      genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 62 }] }]).rows,
+    );
     let inFlight = 0;
     let maxInFlight = 0;
     const calls: string[] = [];
@@ -1436,9 +1565,11 @@ test("s3_drain_cursor_concurrent: dois drenos concorrentes não corrompem o curs
 test("s4_l1_audit_accept_not_confirm: lote aceito é registrado como NÃO confirmado", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    const backend = makeBackend(genMsgs(20, 1000));
+    const backend = makeBackend(
+      genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]).rows,
+    );
     const { client } = stubClient(async () => ({ job_id: "job_l1", status: "queued" }));
-    const outcome = await ingestOnce(rt(statePath, client), backend, "ses_a");
+    const outcome = await ingestOnce(rt(statePath, client), backend, "ses_a", true);
     assert.equal(outcome.sent, true);
 
     const st = loadState(statePath);
@@ -1446,7 +1577,7 @@ test("s4_l1_audit_accept_not_confirm: lote aceito é registrado como NÃO confir
     const audit = st.sentBatches![0]!;
     assert.equal(audit.hash, outcome.hash);
     assert.equal(audit.job_id, "job_l1");
-    assert.equal(audit.reference_time, new Date(1019).toISOString());
+    assert.equal(audit.reference_time, new Date(1002).toISOString());
     assert.equal(audit.confirmed, false, "o 202 confirma o ACEITE, não o processamento");
     assert.match(audit.accepted_at, /^\d{4}-\d{2}-\d{2}T/);
   } finally {
@@ -1457,10 +1588,12 @@ test("s4_l1_audit_accept_not_confirm: lote aceito é registrado como NÃO confir
 test("s4_l1_worker_failure_not_resent: lote que 'morre' no worker NÃO é reenviado (sem retry)", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    const backend = makeBackend(genMsgs(20, 1000));
+    const backend = makeBackend(
+      genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]).rows,
+    );
     const { client, calls } = stubClient(async () => ({ job_id: "j", status: "queued" }));
     // 1ª passada: aceito (o worker pode tê-lo perdido — o plugin não sabe).
-    await ingestOnce(rt(statePath, client), backend, "ses_a");
+    await ingestOnce(rt(statePath, client), backend, "ses_a", true);
     assert.equal(calls.length, 1);
     const audit = loadState(statePath).sentBatches![0]!;
     // O operador consegue IDENTIFICAR o lote perdido pelos dados de auditoria.
@@ -1512,9 +1645,11 @@ test("s4_l2_audit_also_bounded: a auditoria L-1 respeita o mesmo teto", () => {
 test("s4_l3_corrupt_state_degrades_and_replays: corromper o estado ⇒ degrada e reinsere", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    const backend = makeBackend(genMsgs(20, 1000));
+    const backend = makeBackend(
+      genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]).rows,
+    );
     const first = stubClient(async () => ({ job_id: "j1" }));
-    await ingestOnce(rt(statePath, first.client), backend, "ses_a");
+    await ingestOnce(rt(statePath, first.client), backend, "ses_a", true);
     assert.equal(first.calls.length, 1);
 
     // Corrompe o estado em disco (L-3).
@@ -1540,8 +1675,222 @@ test("s2_rows_threshold_semantics: limiar conta LINHAS (sanção ADR-007 §4.4),
 });
 
 // ---------------------------------------------------------------------------
-// Guarda de workspace do `--ingest` (fail-closed)
+// E4-S7a — leitura por turno: contagem por conteúdo e cursor janela≠consumida
 // ---------------------------------------------------------------------------
+
+/** Limites "sem teto" (só a fronteira de turno decide) de `readTurn`. */
+function turnLimits(over: Partial<import("../src/ingest/db.ts").TurnLimits> = {}) {
+  return { maxMessages: 60, maxBytes: 0, closedByAge: false, ...over };
+}
+
+test("s7a_turn_read_single: 1 user + 3 assistant ⇒ 1 fatia com 4 mensagens", () => {
+  const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 3 }] }]);
+  const read = readTurn(makeBackend(rows), "ses_a", { last_ts: 0, last_id: "" }, turnLimits({
+    closedByAge: true,
+  }));
+  assert.equal(read.messages.length, 4);
+  assert.equal(read.closed, true);
+  assert.equal(read.more, false);
+  assert.equal(read.opener?.content, "pedido");
+  assert.equal(read.isContinuation, false);
+});
+
+test("s7a_turn_open_at_tail: user + 2 assistant sem próximo user ⇒ turno ABERTO", () => {
+  const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]);
+  const read = readTurn(makeBackend(rows), "ses_a", { last_ts: 0, last_id: "" }, turnLimits());
+  assert.equal(read.closed, false);
+  assert.equal(read.more, false);
+});
+
+test("s7a_turn_frontier_stops: 2 turnos ⇒ a 1ª leitura para no 1º", () => {
+  const { rows } = genTurns([
+    { opener: { text: "p1" }, assistants: [{ count: 2 }] },
+    { opener: { text: "p2" }, assistants: [{ count: 2 }] },
+  ]);
+  const read = readTurn(makeBackend(rows), "ses_a", { last_ts: 0, last_id: "" }, turnLimits());
+  assert.equal(read.messages.length, 3);
+  assert.equal(read.messages.some((m) => m.content === "p2"), false, "2º turno não entra");
+  assert.equal(read.closed, true);
+  assert.equal(read.more, false);
+});
+
+test("s7a_frontier_user_not_consumed: o cursor não come a `user` de fronteira", () => {
+  const { rows } = genTurns([
+    { opener: { text: "p1" }, assistants: [{ count: 2 }] },
+    { opener: { text: "p2" }, assistants: [{ count: 2 }] },
+  ]);
+  const backend = makeBackend(rows);
+  const first = readTurn(backend, "ses_a", { last_ts: 0, last_id: "" }, turnLimits());
+  assert.deepEqual(first.last, { last_ts: 1002, last_id: "msg_002" });
+  // Não basta o FIM da 1ª leitura: o INÍCIO da 2ª tem de ser a `user` do 2º.
+  const second = readTurn(backend, "ses_a", first.last!, turnLimits());
+  assert.equal(second.messages[0]!.role, "user");
+  assert.equal(second.messages[0]!.content, "p2");
+});
+
+test("s7a_tail_noncontent_consumed: a cauda sem conteúdo é consumível", () => {
+  const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 1 }], nonContent: [{ count: 29 }] }]);
+  const backend = makeBackend(rows);
+  const first = readTurn(backend, "ses_a", { last_ts: 0, last_id: "" }, turnLimits({
+    closedByAge: true,
+  }));
+  assert.equal(first.messages.length, 2);
+  assert.equal(first.last?.last_id, "msg_030", "`last` na 29ª linha `tool`");
+  const second = readTurn(backend, "ses_a", first.last!, turnLimits());
+  assert.equal(second.rows, 0, "a 2ª leitura não devolve linhas (sem resíduo)");
+});
+
+test("s7a_tail_only_turn_no_deadlock: só `tool` restante avança e depois esgota", () => {
+  const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 1 }], nonContent: [{ count: 5 }] }]);
+  const backend = makeBackend(rows);
+  // Cursor já consumiu o conteúdo; restam as 5 linhas `tool`.
+  const afterContent = { last_ts: 1001, last_id: "msg_001" };
+  const read = readTurn(backend, "ses_a", afterContent, turnLimits());
+  assert.deepEqual(read.messages, []);
+  assert.equal(read.last?.last_id, "msg_006", "o cursor avança sobre a cauda");
+  assert.equal(isExhausted(backend, "ses_a", read.last!), true);
+});
+
+test("s7a_content_count_ignores_nontext: 30 linhas, 4 com texto ⇒ não corta", () => {
+  const { rows } = genTurns([
+    { opener: { text: "pedido" }, assistants: [{ count: 3 }], nonContent: [{ count: 26 }] },
+  ]);
+  const read = readTurn(makeBackend(rows), "ses_a", { last_ts: 0, last_id: "" }, turnLimits({
+    maxMessages: 4,
+  }));
+  assert.equal(read.messages.length, 4);
+  assert.equal(read.rows, 30);
+});
+
+test("s7a_user_without_text_does_not_open: `user` silencioso não divide o turno", () => {
+  const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 1 }], silentUser: true }]);
+  const read = readTurn(makeBackend(rows), "ses_a", { last_ts: 0, last_id: "" }, turnLimits({
+    closedByAge: true,
+  }));
+  assert.equal(read.messages.length, 2);
+  assert.equal(read.opener?.content, "pedido");
+});
+
+test("s7a_opener_null_before_first_user: assistant antes de qualquer `user`", () => {
+  const rows: FakeMsg[] = [
+    { id: "msg_000", session_id: "ses_a", time_created: 1000, role: "assistant", texts: ["oi"] },
+    { id: "msg_001", session_id: "ses_a", time_created: 1001, role: "assistant", texts: ["tudo bem"] },
+  ];
+  const read = readTurn(makeBackend(rows), "ses_a", { last_ts: 0, last_id: "" }, turnLimits());
+  assert.equal(read.messages.length, 2);
+  assert.equal(read.opener, null);
+  assert.equal(read.isContinuation, false);
+});
+
+test("s7a_pagination_internal: turno de 300 linhas pagina (>256 linhas lidas)", () => {
+  // 300 linhas no MESMO turno: 1 user + 150 assistant com texto intercalados
+  // com 149 linhas `tool`. O teto de 200 mensagens só é atingido depois de
+  // 200 linhas lidas ⇒ a paginação interna (256) precisa continuar.
+  const rows: FakeMsg[] = [
+    { id: "msg_000", session_id: "ses_a", time_created: 1000, role: "user", texts: ["pedido"] },
+  ];
+  // A cada 4 linhas, uma é `tool`: o 200º conteúdo cai por volta da linha 266
+  // (2 páginas de 256) e o turno tem 300 linhas.
+  for (let i = 1; i <= 299; i++) {
+    const isContent = i % 4 !== 0;
+    rows.push({
+      id: `msg_${String(i).padStart(3, "0")}`,
+      session_id: "ses_a",
+      time_created: 1000 + i,
+      role: "assistant",
+      texts: isContent ? [`#${i} x`] : [],
+    });
+  }
+  const read = readTurn(makeBackend(rows), "ses_a", { last_ts: 0, last_id: "" }, turnLimits({
+    maxMessages: 200,
+  }));
+  assert.ok(read.rows > 256, `paginação interna: rows=${read.rows}`);
+  assert.equal(read.messages.length, 200);
+  assert.equal(read.more, true);
+});
+
+test("s7a_compaction_counts_as_content: `[session compacted]` entra nas mensagens", () => {
+  const rows: FakeMsg[] = [
+    { id: "msg_000", session_id: "ses_a", time_created: 1000, role: "user", texts: ["pedido"] },
+    {
+      id: "msg_001",
+      session_id: "ses_a",
+      time_created: 1001,
+      role: "assistant",
+      texts: [],
+      mode: "compaction",
+    },
+  ];
+  const read = readTurn(makeBackend(rows), "ses_a", { last_ts: 0, last_id: "" }, turnLimits({
+    closedByAge: true,
+  }));
+  assert.equal(read.messages.length, 2);
+  assert.equal(read.messages[1]!.content, "[session compacted]");
+});
+
+test("s7a_read_error_no_advance: falha em `part` lança e o cursor fica intacto", () => {
+  const base = makeBackend(genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]).rows);
+  let partCalls = 0;
+  const flaky: SqliteBackend = {
+    query: (sql, params) => {
+      if (sql.includes("FROM part")) {
+        partCalls++;
+        if (partCalls === 1) throw new Error("SQLITE_BUSY: database is locked");
+      }
+      return base.query(sql, params);
+    },
+    close: () => {},
+  };
+  const cursor = { last_ts: 0, last_id: "" };
+  assert.throws(
+    () => readTurn(flaky, "ses_a", cursor, turnLimits()),
+    (e: unknown) => e instanceof IngestReadError,
+  );
+  // O cursor recebido não é mutado; a releitura recupera o turno inteiro.
+  assert.deepEqual(cursor, { last_ts: 0, last_id: "" });
+  const retry = readTurn(flaky, "ses_a", cursor, turnLimits({ closedByAge: true }));
+  assert.equal(retry.messages.length, 3);
+});
+
+
+
+test("s7a_frontier_wins_over_cap: 60 msgs + `user` seguinte ⇒ more = false", () => {
+  // A fronteira vence o teto (decisão 3): o turno tem exatamente o teto de
+  // mensagens e a próxima é a `user` de um turno novo — NÃO é continuação.
+  const { rows } = genTurns([
+    { opener: { text: "pedido" }, assistants: [{ count: 59 }] },
+    { opener: { text: "proximo" }, assistants: [{ count: 2 }] },
+  ]);
+  const backend = makeBackend(rows);
+  const read = readTurn(backend, "ses_a", { last_ts: 0, last_id: "" }, turnLimits({
+    maxMessages: 60,
+  }));
+  assert.equal(read.messages.length, 60);
+  assert.equal(read.more, false, "fronteira vence o teto: não é continuação");
+  assert.equal(read.closed, true);
+  // E a `user` do 2º turno sobrevive ao cursor.
+  const next = readTurn(backend, "ses_a", read.last!, turnLimits());
+  assert.equal(next.messages[0]!.content, "proximo");
+});
+
+test("s7a_invalid_rows_close_instead_of_open: janela só-inválida não devolve turno aberto", () => {
+  // Linhas sem id/ts válidos não são consumíveis: a fatia fecha (nada a
+  // enviar) em vez de devolver `closed=false` com `last=null` — o par que a
+  // decisão 6 proíbe (nunca "avança zero" com o turno aberto).
+  const backend = fakeBackend((sql: string): DbRow[] => {
+    if (sql.includes("FROM message")) {
+      return [
+        { id: "", time_created: 1000, data: JSON.stringify({ role: "user" }) },
+        { id: "m2", time_created: null, data: JSON.stringify({ role: "user" }) },
+      ];
+    }
+    return [];
+  });
+  const read = readTurn(backend, "ses_a", { last_ts: 0, last_id: "" }, turnLimits());
+  assert.equal(read.last, null);
+  assert.equal(read.closed, true, "sem progresso possível: fecha em vez de dizer aberto");
+  assert.equal(read.more, false);
+});
 
 /** Backend fake com UMA sessão e seu projeto (vínculo `session→project`). */
 function scopeBackend(
