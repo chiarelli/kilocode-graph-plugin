@@ -1,9 +1,16 @@
 # RFC-005 — Episódios no RAG injetado e contexto do lote de ingestão
 
-**Status:** **aberto — Parte 1 decidida e implementada; Parte 2 em aberto.**
+**Status:** **aberto — Parte 1 e o desenho da Parte 2 decididos; implementação da
+Parte 2 pendente.**
 A §5.3 (texto de expansão + teto `INSTRUCTION_MAX_CHARS` 1000→1200) foi aprovada
-pelo dono em 2026-11-13 e está em `src/hooks/system.ts`. Nenhuma epic reservada:
-a Parte 2 (P5/P6) segue sem decisão.
+pelo dono em 2026-11-13 e está em `src/hooks/system.ts`. Na Parte 2, o dono fixou
+a intenção (**memória de projeto, não de sessão**) e apontou o risco de
+idempotência na migração por turnos; a rev. 5 corrige a §8 e detalha a idempotência (§10.2).
+**P6 rebaixada** (a janela de 10 é do projeto e isso é desejado). A P5 está
+**especificada** (§10.1): `batch_size` conta mensagens com conteúdo, turno abre no
+primeiro `user` com conteúdo, split entre mensagens, cabeçalho completo do
+pedido, **cap default 60**. Nenhuma epic reservada; falta a spec de
+implementação.
 **Data:** 2026-11-13
 **Autor:** verificação empírica sobre o corpus real (`workspace`
 `kilocode-graph-plugin-b3527df0`, programa `hermes-agent`; `kilo.db` local e
@@ -43,15 +50,18 @@ Duas perguntas, duas respostas curtas, ambas **medidas**, não estimadas:
    o graphiti injeta os **10 episódios anteriores** (`RELEVANT_SCHEMA_LIMIT=10`,
    `graphiti.py:1144-1154`) e manda usá-los "só para desambiguar e manter
    continuidade" (`extract_edges.py:139`). Isso cobre **83,2%** dos lotes sem
-   `user`. O defeito real é outro: **15,8%** das janelas são 100% de **outras
-   sessões** e **63,9%** são mistas. E o *prepend* proposto cria três problemas
-   novos: a mesma mensagem de user viraria evidência em até **21 episódios**
-   (58,7% dos 247 âncoras; média 3,53) e o âncora tem mediana de
-   **24 min** de idade (p90 93 min; **21% acima de 1h**) — e adiciona
+   `user`. O defeito real é a **ausência de âncora no próprio lote**, não a
+   janela: ela é do `group_id`, isto é, **do projeto** — e essa é a intenção
+   declarada (memória de projeto, não de sessão). Medido: só **1,6%** dos lotes
+   têm sessão estrangeira **concorrente** (±15 min); a idade do contexto
+   estrangeiro é p50 **64 min** (p90 58 h, 82% em menos de 1 dia). O *prepend*
+   proposto cria três problemas novos: a mesma mensagem de user viraria evidência
+   em até **21 episódios** (58,7% dos 247 âncoras; média 3,53), o âncora tem
+   mediana de **24 min** (p90 93 min; **21% acima de 1h**) e adiciona
    **+2,62 MB**, que é **57%** do volume atual do corpus. A correção que ataca a
-   causa é **lote alinhado a turno**: 0,1% dos episódios ficam sem `user`
-   (contra 59,7%), *sem* duplicação, *sem* staleness e **32% menos episódios**
-   para o extrator.
+   causa é **lote alinhado a turno**: 0,3% dos episódios ficam sem `user`
+   (contra 59,7%), *sem* duplicação, *sem* staleness e **−23,3% de episódios**
+   para o extrator (2.070 → 1.588 no banco inteiro).
 
 Nenhuma das duas propostas do pedido deve ser implementada **como escrita**. As
 §§5 e §10 trazem as opções com custo; a §11 lista o que falta decidir.
@@ -78,7 +88,7 @@ que a sustenta.
 | Corpus | Fonte | Uso |
 |---|---|---|
 | **A** | `~/.local/share/kilo/kilo.db`, **120 sessões** mais longas, janelas de 20 **linhas** de `message` (a mesma consulta de `readBatch`, `db.ts:361-365`) | composição do lote, tamanho do corpo, distância até a mensagem de `user` anterior |
-| **B** | mesmo banco, **300 sessões**, linha do tempo **por projeto** (`session.project_id → project.worktree`) | poluição entre sessões na janela de 10 episódios do graphiti |
+| **B** | mesmo banco, **300 sessões**, linha do tempo **por projeto** (`session.project_id → project.worktree`) | composição da janela de 10 episódios do graphiti (§8) |
 | **C** | memtier vivo, `POST /v1/recall` (várias queries) + `POST /v1/memory/episodes` / `/v1/memory/episode-facts` | custo e conteúdo real de fatos e episódios |
 | **D** | `/tmp/kilocode-graph-plugin.log` (3.479 linhas de injeção; **1.951 reais**, as outras 1.528 de teste com `recall_ms=0`) | orçamento e latência efetivamente gastos no hook |
 
@@ -408,20 +418,59 @@ até haver evidência de que `memory_episode_facts` não basta.
 
 ## 6. Como o lote é montado hoje
 
-`readBatch` lê **20 linhas de `message`** pela tupla `(time_created, id)`
-(`db.ts:358-365`), e `shouldSend` conta **linhas lidas**, não mensagens com texto
-(`batch.ts:86-88`). Só `user`/`assistant` com `part.text` viram mensagens do
-corpo (`db.ts:330-332`).
+**`batch_size` conta LINHAS de `message`, não mensagens.** O `LIMIT ?` de
+`readBatch` incide sobre a tabela `message` (`db.ts:361-365`), e `shouldSend`
+compara esse número de linhas com `batch_size` (`batch.ts:86-88`). Só
+`user`/`assistant` com `part.text` viram mensagens do corpo (`db.ts:330-332`);
+as demais linhas **consomem a cota sem produzir conteúdo**.
 
-Consequência medida no corpus A:
+> **Por que 60% das linhas lidas não têm texto.** No `kilo.db` real o
+> assistente grava **uma linha de `message` por passo**, e a maioria dos passos
+> não tem `part.text`: 28.057 mensagens de `mode: "code"` e apenas 10.389 com
+> texto (63% sem texto); `task-decomposer`, 83% sem; `ask`, 78% sem. Não é
+> defeito do plugin — é a forma do banco de origem.
+
+Consequência medida **no banco inteiro** (599 sessões, 36.916 linhas; substitui
+o corpus A da rev. 3):
 
 | Propriedade | Valor |
 |---|---|
-| linhas de `message` | 36.582 |
-| linhas com `part.text` | 14.885 (**40,7%**) |
-| razão `assistant:user` entre as renderizadas | **8,8 : 1** |
-| mensagens renderizadas por janela de 20 linhas | p50 **8**, p90 14, máx 20 |
-| janelas sem **nenhuma** linha `user:` | **873 / 1.462 = 59,7%** |
+| linhas de `message` | **36.916** |
+| linhas com `part.text` | 14.693 (**39,8%**) |
+| mensagens com texto por janela de 20 linhas | p50 **6**, p90 14, p99 19, máx 20, média **6,7** |
+| **cota desperdiçada** (linhas lidas sem texto) | **22.223 = 60,2%** |
+| janelas com **zero** conteúdo | **120** (descartadas sem gerar episódio) |
+| janelas com **≤2** mensagens de conteúdo | **577 = 26,3%** |
+| janelas enviadas sem nenhuma linha `user` | **996 / 2.072 = 48,1%** |
+| razão `assistant:user` entre as renderizadas | **~9,7 : 1** |
+
+### 6.1 A fatia não perde conteúdo — mas fragmenta o turno
+
+Medido, para responder à pergunta "já perdemos conteúdo na fatia de
+`batch_size`?":
+
+| Pergunta | Resposta medida |
+|---|---|
+| alguma mensagem **com texto** fica fora de todos os lotes? | **Não.** 14.699 de 14.699 aparecem em algum lote enviável (0 fora) |
+| janelas com zero conteúdo são descartadas? | Sim, 120 — mas não há conteúdo nelas para perder |
+| o fatiamento perde conteúdo? | **Não.** O cursor avança sobre linhas lidas e a janela seguinte continua |
+
+O problema da fatia não é perda, é **coesão**:
+
+| Sintoma | Valor |
+|---|---|
+| lotes enviados | 2.072 |
+| lotes que **começam no meio de um turno** | **1.387 = 66,9%** |
+| lotes que **terminam em `assistant`** (turno cortado) | 1.800 = 86,9% |
+| lotes cujo turno final **continua** no lote seguinte | **1.304 = 62,9%** |
+| turnos partidos em **>1 lote** | **590 / 1.589 = 37,1%** (p90 3 lotes, p99 13, máx **22**) |
+| turnos inteiros em 1 lote | 999 = 62,9% |
+| lotes que misturam **>1 turno** | 507 = 24,5% |
+| lotes sem `user` que começam no meio do turno | **996 / 996 = 100%** |
+
+A ligação com o sintoma da §7 é exata: **todo** lote sem `user` começa no meio de
+um turno. Não são dois problemas, é um: o corte por 20 linhas atravessa a
+fronteira do turno, e o `user` que abriu o turno ficou no lote anterior.
 
 O próprio código já registra o fenômeno (`batch.ts:82-84`: "uma janela de 20
 linhas costuma render ~2 mensagens no episódio"). O número atual é ~8 porque o
@@ -449,37 +498,82 @@ para os **1.102** episódios sem `user`:
 Distância até o episódio anterior **da mesma sessão** com `user`: p50 **2**
 episódios, p90 8, máx 10.
 
-> **Achado central da Parte 2:** o problema não é "o lote não tem `user`".
-> Em 83,2% dos casos o contexto do turno **está** a ≤10 episódios de distância,
-> dentro da janela que o graphiti já usa. O problema é que essa janela é
-> **global ao workspace**, não à sessão.
+> **Achado central da Parte 2 (corrigido em 2026-11-13):** o problema não é
+> "o lote não tem `user`", e **não** é "o contexto vem do projeto errado". Em
+> 83,2% dos casos o contexto do turno **está** a ≤10 episódios de distância,
+> dentro da janela que o graphiti já usa — e essa janela é do `group_id`, que
+> **é o projeto**. Como a intenção declarada é memória de **projeto** (a
+> ingestão é assíncrona, então memória de sessão não ficaria disponível a tempo),
+> contexto de outras sessões do mesmo projeto é **característica desejada**, não
+> defeito. O problema real é mais estreito: o lote não carrega a própria âncora,
+> e **1,6%** dos lotes têm sessão estrangeira ativa ao mesmo tempo — aí sim o
+> extrator pode confundir "quem pediu o quê".
 
-## 8. O defeito medido: poluição entre sessões
+## 8. A janela de contexto: característica, não defeito
 
-Linha do tempo **por projeto** (corpus B). É a ordem correta porque a janela é
-`ORDER BY e.valid_at DESC LIMIT 10` dentro do `group_id` — e `valid_at` é o
-`reference_time` do lote; o plugin não manda `saga`, então a janela atravessa
-sessões. Contagem sobre **1.877** lotes com janela prévia:
+> **Correção de 2026-11-13.** Esta seção nasceu (rev. 1–4) como "poluição entre
+> sessões" e concluía que 15,8% dos lotes recebiam *"desambiguação com o projeto
+> errado"*. **Estava errado.** A janela é `ORDER BY e.valid_at DESC LIMIT 10`
+> dentro do `group_id`, e `group_id = {programa}--{workspace}`
+> (`iam.py:3358-3365`): a janela é **do projeto**. Sessões diferentes do mesmo
+> projeto são exatamente o que a intenção declarada pede — memória completa do
+> projeto, não da sessão, porque a ingestão é assíncrona e memória de sessão não
+> ficaria disponível a tempo. Mantida a medição; corrigida a interpretação.
 
-| Composição da janela dos 10 episódios anteriores | Episódios | % |
+Linha do tempo **por projeto** (corpus B), **1.595** lotes com janela prévia
+(6 sem janela). Recomputado em 2026-11-13:
+
+| Composição da janela dos 10 episódios anteriores | Lotes | % |
 |---|---|---|
-| **100% da mesma sessão** | 376 | 20,0% |
-| mista (mesma sessão + outras) | 1.199 | **63,9%** |
-| **0% da mesma sessão** (só outras sessões) | 296 | **15,8%** |
-| janela vazia | 6 | 0,3% |
+| **100% da mesma sessão** | 454 | 28,5% |
+| mista (mesma sessão + outras) | 920 | **57,7%** |
+| **0% da mesma sessão** (só outras sessões) | 221 | **13,9%** |
 
-Ou seja: em **15,8%** dos lotes o extrator recebe 10 episódios que **não têm
-nenhuma relação de sessão** com o lote atual, e em **63,9%** recebe uma mistura.
-Como o prompt manda usar `PREVIOUS MESSAGES` para desambiguar, isso é
-**desambiguação com o projeto errado** — a fonte mais provável de fatos que
-atribuem decisões à sessão errada.
+O que separa "contexto útil de projeto" de "risco de confusão" não é a proporção
+de sessões estrangeiras, é a **concorrência temporal**:
 
-**Agravante:** `saga` **não** resolve isto. O memtier repassa `saga`
-(`memory.py:584`) e o graphiti cria `Saga`/`HAS_EPISODE`/`NEXT_EPISODE`, mas
-`add_episode` chama `retrieve_episodes` **sem** `saga=` (`graphiti.py:1145-1151`)
-— a janela de 10 continua sendo do `group_id` inteiro. O contorno real existe na
-API (`previous_episode_uuids`, `graphiti.py:1055`), mas **o memtier não o
-expõe** (`IngestBody` em `main.py:957-960` tem só `body`/`name`/`saga`).
+| Métrica (lotes com sessão estrangeira na janela) | Valor |
+|---|---|
+| lotes com sessão estrangeira na janela | 71,5% (1.141 / 1.595) |
+| lotes com sessão estrangeira **ativa no mesmo momento** (±15 min) | **1,6%** (25 / 1.595) |
+| lotes com sessão estrangeira ativa em ±60 min | 3,6% (57) |
+| idade do episódio estrangeiro | p10 **13 min**, p50 **64 min**, p90 3.511 min (58 h) |
+| episódios estrangeiros com < 1 dia | **82,4%** |
+
+Leitura: a janela de 10 entrega **histórico recente do mesmo projeto**, quase
+sempre de minutos a horas atrás. É a memória de projeto funcionando. O risco real
+é estreito — **1,6%** dos lotes, onde duas sessões do mesmo projeto rodam ao
+mesmo tempo e o extrator pode atribuir a decisão à sessão errada. Não é motivo
+para escopar a janela por sessão (ver P6).
+
+### 8.1 Por que o `saga` não escopa a janela (e não deve)
+
+O plugin **nunca envia `saga`**: 0 ocorrências em `src/` e `tests/`. A cadeia
+existe e é fiel até o último elo, onde para:
+
+| Camada | Comportamento | Veredito |
+|---|---|---|
+| Plugin | não envia `saga` | correto — nunca prometeu |
+| Memtier (borda) | `IngestBody.saga` (≤256 chars, `main.py:960`) → `queue.py:197` | correto |
+| Memtier (worker) | repassa `saga` a `ingest_episode` (`worker.py:476`) | correto |
+| Memtier (use case) | `add_episode(..., saga=saga_name)` (`memory.py:584`) | correto |
+| graphiti-core | cria `SagaNode` + `HAS_EPISODE` + `NEXT_EPISODE`, grava first/last | **grava, não lê** |
+| graphiti-core | `add_episode` chama `retrieve_episodes()` **sem `saga=`** (`graphiti.py:1144-1151`) | **elo quebrado** |
+| graphiti-core | `retrieve_episodes(saga=…)` **já implementado** (`graph_data_operations.py:96-139`, `falkordb/.../episode_node_ops.py:240+`) | pronto, não usado |
+
+Isto é limitação do **graphiti-core 0.30.2**, não bug do plugin nem do memtier.
+Dois contornos existem na API e não são expostos pelo memtier:
+
+- `previous_episode_uuids` (`graphiti.py:1053`) — permite passar a janela exata;
+  `IngestBody` não o expõe (só `body`/`name`/`saga`).
+- `saga=` no `retrieve_episodes` — implementado, basta repassar de
+  `add_episode`; não depende do cliente.
+
+**Sob a intenção declarada, isto não deve ser "consertado".** Escopar por sessão
+trocaria 1,6% de risco por perda do contexto de projeto em 71,6% dos lotes. O
+`saga` hoje é metadado de escrita: custa escrita, não rende recuperação. O
+`recall` filtra **só** por `group_id` (`memory.py:476`) — o `saga` não participa
+da recuperação.
 
 ## 9. O *prepend* proposto: custo medido
 
@@ -511,8 +605,9 @@ Três problemas, todos medidos:
    condição antiga a conteúdo atual — o oposto do que a janela de 10 existia
    para fazer.
 3. **Não resolve o defeito real.** O prepend garante que "existe um `user` no
-   corpo" (métrica de forma), não que existe **contexto da sessão certa**
-   (métrica de conteúdo). Os 15,8% de janelas 100% alheias continuam alheias.
+   corpo" (métrica de forma), não que o lote carregue a **própria âncora**
+   (métrica de conteúdo). Ele reintroduz uma âncora velha — p50 24 min, 21% acima
+   de 1 h — em vez de fechar o lote no `user` que de fato abriu o turno.
 
 Do lado positivo: o prepend **não** estoura o limite de corpo. Máximo medido
 com prepend: **25.169 bytes** (p99 18.642), contra
@@ -525,25 +620,35 @@ com prepend: **25.169 bytes** (p99 18.642), contra
 Um turno começa na mensagem de `user`. Em vez de cortar a cada 20 **linhas**,
 fechar o lote no **próximo `user`** (ou em `session.idle`/`drainAll`).
 
-Medido (mesmo corpus A):
+Medido no **banco inteiro** (599 sessões, 36.877 linhas de `message`; substitui
+o corpus A da rev. 3):
 
-| Estratégia | Episódios | sem linha `user` | bytes p50 | bytes p90 | bytes p99 | máx | >64 KB |
+| Estratégia | Episódios | sem `user` | bytes p50 | p90 | p99 | máx | >64 KB |
 |---|---|---|---|---|---|---|---|
-| A) janela de 20 linhas (hoje) | **1.462** | 873 (**59,7%**) | 1.683 | 8.076 | 20.949 | 30.471 | 0 |
-| B) alinhado a turno | **993** | **1 (0,1%)** | 2.740 | 11.488 | 26.376 | 37.122 | 0 |
+| A) janela de 20 linhas (hoje) | **2.070** | 59,7% | 2.332 | 11.064 | 22.066 | 43.206 | 0 |
+| B) alinhado a turno | **1.588** | **0,3%** (4 de 1.592) | 3.691 | 13.413 | 26.062 | 37.317 | 0 |
 
-Ganhos: **-32% de episódios** (menos chamadas `add_episode`, −32% de custo de
-extração), 0,1% sem `user`, **zero duplicação de âncora**, **zero staleness**
-(o `user` é o primeiro item por construção), e o corpo continua abaixo de 64 KB.
+Ganhos: **−23,3% de episódios** (menos chamadas `add_episode`), 0,3% sem `user`,
+**zero duplicação de âncora**, **zero staleness** (o `user` é o primeiro item por
+construção), e o corpo continua abaixo de 64 KB. O 0,3% são 4 sessões que
+começam sem `user` — não há o que alinhar.
 
 Custo/risco a tratar na spec, não escondido aqui:
 
-- **Corte por dois eixos.** 13,0% dos turnos passam de 20 mensagens renderizadas
-  (p50 4, p90 27, p99 149, máx **266**). Turno grande precisa split por linhas **e**
+- **Corte governado por LINHAS, não por mensagens.** `readBatch` lê linhas com
+  `LIMIT batch_size`. A distribuição por turno é muito diferente nos dois eixos:
+
+  | por turno | p50 | p90 | p99 | máx | > 20 |
+  |---|---|---|---|---|---|
+  | linhas lidas | **10** | 45 | 252 | **470** | **27,5%** |
+  | mensagens com texto | 4 | 17 | 101 | 261 | 8,3% |
+
+  São **27,5%** dos turnos acima de 20 linhas — não os 13,0% da rev. 3 (corpus A,
+  só as 120 sessões mais longas). Turno grande precisa split por linhas **e**
   limite de bytes. Nesse caso — e **só** nesse caso — o pedaço de continuação
   leva um cabeçalho curto com o pedido do turno. Isso é o prepend da §9 aplicado
-  **na minoria** (13,0%) e **imediatamente** depois do `user` (idade ≈ 0), não a
-  cada 20 linhas com âncora de 24 min.
+  **na minoria** e **imediatamente depois do `user`** (idade ≈ 0), não a cada 20
+  linhas com âncora de 24 min.
 - **Latência de disponibilidade.** O lote só fecha no próximo `user` ou em
   `session.idle`. A memória de um turno passa a entrar **no fim do turno**, não
   no meio. Como a ingestão já é assíncrona e posterior ao turno, o RAG do mesmo
@@ -552,20 +657,223 @@ Custo/risco a tratar na spec, não escondido aqui:
   (ADR-008 intacto); muda só **onde** o lote fecha. Um turno incompleto não pode
   ser enviado e perdido — a decisão "fechar no `session.idle`" precisa ser
   explícita.
-- **Idempotência.** `batchHash` muda de conteúdo para os mesmos ids; `sentBatchHashes`
-  invalida os lotes antigos por hash. É migração de estado, não bug — precisa
-  estar na spec.
+- **Idempotência — ver §10.2.** O cursor é a defesa primária e **não** muda com
+  a estratégia: migrar não reingere nada. O `batchHash` é defesa secundária e
+  **precisa** ser fortalecido sob turnos (medido: 108 lotes afetados por colisão,
+  maior grupo 66).
 
-### P6 — (complementar, exige memtier) Escopar os 10 episódios anteriores por sessão
+### 10.1 [DECIDIDO em 2026-11-13] Especificação do lote alinhado a turno
+
+Decisões do dono nesta data, todas com medição de apoio (§6.1, §10.3):
+
+1. **`batch_size` passa a contar mensagens COM CONTEÚDO**, não linhas de
+   `message`. "Com conteúdo" é exatamente o critério de `readBatch`
+   (`db.ts:417-419`): `content !== ""` depois de `reconstructContent` — isto é,
+   `part.type === "text"` com `text.trim()` **mais** o marcador
+   `[session compacted]` do assistente em `mode: "compaction"`. Tudo o mais
+   (`tool`, `reasoning`, `step-start`, `patch`, `file`) não conta.
+   No banco real: **14.717 contam, 22.237 não**.
+2. **O turno abre na primeira mensagem de `user` COM CONTEÚDO.** Um `user` sem
+   texto (4,2%: 67 de 1.590 — slash-commands e controle) **não** abre turno novo
+   e não serve de âncora. Ele permanece dentro do turno corrente.
+3. **O lote fecha** ao encontrar o próximo `user` com conteúdo (fronteira de
+   turno), **ou** ao acumular `batch_size` mensagens com conteúdo, **ou** em
+   `session.idle`/`drainAll` (turno aberto).
+4. **O split nunca corta dentro de uma mensagem.** Corta sempre entre
+   mensagens. A mensagem entra inteira ou vai inteira para a fatia seguinte.
+5. **A fatia de continuação leva o pedido do turno no topo**, com o texto
+   **completo** da `user` que abriu o turno — não truncado. Truncar em 200 chars
+   cobriria só 23,4% dos casos (o p50 das mensagens de `user` é 419 bytes).
+   A fatia começa na mensagem imediatamente após o corte.
+6. **`batch_size` = teto de mensagens com conteúdo por episódio**, default
+   **60**. Não é mais leitura por vez nem limiar de gatilho (ver 6a).
+   Justificativa do valor em §10.3.
+
+**Precisões obrigatórias (2026-11-13, revisão do desenho):**
+
+- **6a. `batch_size` muda de SIGNIFICADO, e só isso: de "quantas linhas ler da
+  sessão" para "quantas mensagens com conteúdo cabem num episódio".**
+  Hoje o mesmo número serve a dois papéis: limiar de gatilho (`shouldSend(rows >=
+  batch)`, `routine.ts:198`) e tamanho do lote. Na P5 o primeiro papel
+  **desaparece** — quem decide enviar é a fronteira de turno — e o segundo
+  permanece, com o objeto trocado: máximo **por episódio**, não por leitura.
+
+  | | hoje | P5 |
+  |---|---|---|
+  | significado | quantas linhas ler da sessão | quantas mensagens com conteúdo cabem num episódio |
+  | papel | limiar de gatilho **e** tamanho do lote | **só** tamanho máximo |
+  | quem manda enviar | `rows >= batch` | fronteira de turno |
+
+  **Por que o papel de limiar precisa sair:** **91,0%** dos turnos têm menos de
+  20 mensagens de conteúdo (p50 = **4**). Mantido o limiar, esses turnos
+  esperariam `session.idle` para sair, e a memória do turno entraria muito depois
+  do fim do turno — o oposto do que a P5 busca. `session.idle`/`drainAll`
+  continua fechando o turno **aberto**.
+
+  **Releitura enquanto o turno está aberto (custo real):** sem cursor a avançar
+  dentro do turno, cada `message.updated` reavalia o turno inteiro. Medido:
+  **55,3×** de amplificação (2.047.013 leituras para 36.988 linhas). Duas saídas
+  para a spec: (a) aceitar — SQLite local é barato; (b) cache em memória do turno
+  aberto por sessão, reavaliando só as novas. A (b) é a correta e **precisa estar
+  na spec**; não é brinde.
+- **6b. O cursor NÃO pode ultrapassar a `user` de fronteira.** Para saber que a
+  fronteira chegou, a leitura precisa **espiar** a próxima `user`. Hoje o cursor
+  avança em toda linha lida (`db.ts:413`: `last = {…}` antes do `continue`).
+  Se a espiada avançar o cursor, a `user` de fronteira é **perdida para sempre**
+  (o próximo lote começa depois dela). A leitura precisa separar **janela lida**
+  de **faixa consumida**: o cursor para na última linha do lote fechado, não na
+  última linha espiada.
+- **6c. Toda fatia de continuação repete o cabeçalho, inclusive a 2ª, 3ª…**
+  O pior turno gera 5 fatias; sem repetir o cabeçalho em todas, as fatias 2+ não
+  têm o pedido do turno. Custo já medido em §10.3 (+1.013 KB no total).
+
+**Efeito medido (banco inteiro, 1.525 turnos com conteúdo):**
+
+| cap | turnos fatiados | episódios | vs. hoje (2.070) | continuações |
+|---|---|---|---|---|
+| 20 | 132 (8,7%) | 1.850 | −10,6% | 325 (17,6%) |
+| 40 | 72 (4,7%) | 1.641 | −20,7% | 116 (7,1%) |
+| **60** | **43 (2,8%)** | **1.585** | **−23,4%** | **60 (3,8%)** |
+
+Com cap 60, **97,2% dos turnos nunca são fatiados**; o pior turno (261
+mensagens) gera 5 fatias. O cabeçalho completo custa **+1.013 KB** no total
+(contra os 2,62 MB do prepend rejeitado na §9) e o corpo máximo fica em
+**20.229 bytes**, muito abaixo de `MAX_INGEST_BODY_BYTES = 64 KB`.
+
+**Testes que a P5 invalida (levantados por leitura do código, não por execução):**
+
+| teste | por que quebra |
+|---|---|
+| `s3_owner_example_63_20` (`tests/ingest.test.ts:1334`) | fixture `genMsgs` alterna user/assistant ⇒ **32 turnos de 2 mensagens**, não "3 lotes de 20 + 1 de 3". O exemplo do dono descreve a janela por linhas; a P5 o substitui. |
+| `s3_remainder_5` (`:1353`) | 5 mensagens alternadas ⇒ 3 turnos, não 1 lote de 5 |
+| `batch_threshold` (`:197`) e `ingest_once_below_threshold` (`:435`) | pinam o **portão** por limiar, que a regra 6a remove |
+| `ingest_once_sends_at_threshold` (`:412`) | idem |
+
+Não é regressão: é mudança de contrato. Os testes precisam ser **reescritos para
+o novo contrato**, não apenas ajustados nos números — e a fixture `genMsgs`
+(user/assistant alternados) deixa de ser representativa, porque no banco real a
+razão é ~9,7:1 e o turno tem p50 4 mensagens de conteúdo.
+
+**Consequência de implementação (não é detalhe livre):** contar mensagens com
+conteúdo exige **ler além do `LIMIT`** até acumular o cap ou encontrar a
+fronteira. O `readBatch` atual faz uma query com `LIMIT` fixo e avança o cursor
+em toda linha lida (`db.ts:361-365`); a P5 exige paginação interna. Custo medido:
+p50 **21** linhas escaneadas por episódio, p90 111, máx 516, média **45,9**. É
+uma mudança estrutural, não um ajuste de constante.
+
+### 10.2 Idempotência na migração: cursor é a verdade, hash é reforço
+
+Levantado pelo dono em 2026-11-13: *"se for usado turnos, esse mecanismo seria
+quebrado e projetos já existentes poderiam ter mensagens reingeridas?"*
+
+**Não. O hash nunca foi o mecanismo principal.** Quem impede reler é o cursor:
+
+- `readBatch` lê `WHERE session_id = ? AND (time_created > ? OR (...))`
+  (`db.ts:361-365`) e **nunca** relê linha já coberta pelo cursor.
+- O cursor é por `(time_created, id)` — **independente do agrupamento**. Ele não
+  sabe se o lote tem 20 linhas ou um turno. Trocar a estratégia **não move o
+  cursor**.
+- `batchHash = djb2(role\0content)` (`batch.ts:31-39`) não inclui ids nem
+  sessão; é prova de idempotência para **releitura**, não para reagrupamento.
+
+**Migração — resíduo medido:**
+
+| Métrica | Valor |
+|---|---|
+| sessões que migram (já têm cursor) | 217 |
+| mensagens pendentes após o cursor antigo | p50 6, p90 16, máx 19, total 1.534 |
+| cauda antes do próximo `user` | p50 5, p90 14, máx **19** |
+| 1º lote pós-migração **sem** `user` | 210 de 217 |
+
+O resíduo é de uma vez, ≤19 mensagens por sessão, e cai no mesmo caminho de
+código que a P5 já exige (lote de continuação com cabeçalho). **Não há
+reingestão de lote já enviado.**
+
+**O que está fraco de fato (e já está fraco hoje):** colisão do hash sob turnos.
+Contagem sobre lotes **enviáveis**:
+
+| chave | lotes | grupos colididos | lotes afetados | maior grupo |
+|---|---|---|---|---|
+| conteúdo, 20 linhas (hoje) | 2.070 | 14 | 32 | 4 |
+| **conteúdo, turno** | 1.588 | 20 | **108** | **66** |
+| sessão + ids de borda, turno | 1.588 | **0** | 0 | 0 |
+| sessão + todos os ids, turno | 1.588 | **0** | 0 | 0 |
+
+O grupo de 66 é `assistant: [session compacted]` — 66 turnos com corpo idêntico
+de 19 chars. Com hash só de conteúdo, **65 seriam pulados em silêncio** (perda,
+não duplicação — o modo de falha é o inverso do que se teme). Outras colisões
+reais são sessões **forkadas** com as mesmas mensagens.
+
+**Plano, em ordem de custo:**
+
+1. **Não tocar no cursor.** Ele é a garantia de não-reingestão.
+2. **Versionar a estratégia** no `graph-ingest.json`: campo
+   `strategy: "lines20-v1" | "turn-v1"`. Hashes de estratégias diferentes não se
+   comparam; o campo torna a migração auditável.
+3. **Fortalecer a chave** para `session\0firstId\0lastId\0role\0content…`.
+   Medido: **0 colisões**. São ~3 linhas em `batch.ts:31-39` + pin em
+   `tests/ingest.test.ts:168-175`.
+4. **Registrar no ADR-008** que cursor e hashes vivem no **mesmo arquivo**
+   (`state.ts`): corromper o estado zera os dois, portanto o hash nunca protegeu
+   contra reset de estado. Se essa proteção for desejada, é um **ledger de ids**
+   separado — custo medido: 64 KB (2.000 ids), 161 KB (5.000), 473 KB (histórico
+   inteiro), contra os 90 KB atuais do arquivo de estado.
+
+### 10.3 Por que o cap default é 60 (e não 20)
+
+A curva satura. Medido, cap = mensagens com conteúdo por episódio:
+
+| cap | turnos fatiados | episódios | continuações | chunks no pior turno |
+|---|---|---|---|---|
+| 20 | 132 (8,7%) | 1.850 | 325 (17,6%) | 14 |
+| 40 | 72 (4,7%) | 1.641 | 116 (7,1%) | 7 |
+| **60** | **43 (2,8%)** | **1.585** | **60 (3,8%)** | 5 |
+
+De 40 para 60 o ganho é modesto em episódios (−56) mas as continuações caem
+quase pela metade (116 → 60), e o custo do cabeçalho cai na mesma proporção. Acima
+de 60 o retorno é marginal: o maior turno do corpus tem 261 mensagens, então
+sempre existirá um resíduo de fatias.
+
+**Por que não cap 20:** gera **5,4×** mais continuações (325 contra 60) para um
+ganho de episódios 2,2× menor (−10,6% contra −23,4%). Como cada continuação
+carrega o cabeçalho completo e substitui parte do contexto por uma repetição, o
+custo por episódio sobe.
+
+**Por que não ilimitado:** 43 turnos produzem 5 fatias no pior caso; sem cap o
+corpo ainda caberia em 64 KB (máx medido 37,3 KB), mas cada `add_episode` pagaria
+extração de até 261 mensagens de uma vez, com risco de timeout e de diluição do
+sinal — o mesmo argumento da §9 contra o episódio-monólito.
+
+**Sensibilidade:** o resultado é estável para o critério de fronteira. Com
+"qualquer `user`" o cap 60 dá 1.650 episódios (−20,3%); com "`user` com
+conteúdo" (a regra decidida), 1.585 (−23,4%). A diferença de 65 episódios vem dos
+67 `user` sem texto, espalhados por 1.591 turnos.
+
+### P6 — (rebaixada a "não recomendada") Escopar os 10 episódios anteriores por sessão
 
 Expor no ingest uma forma de a janela de contexto ser **da sessão**: (a) repassar
 `previous_episode_uuids` ao `add_episode`, ou (b) fazer o `retrieve_episodes`
 filtrar por `saga` quando `saga` vier preenchido. Ambos são mudança de memtier
-(`main.py:957-960`, `memory.py:577-585`) e é o que remove os **15,8%** de janelas
-alheias e baixa os 63,9% mistas.
+(`main.py:957-960`, `memory.py:577-585`) e reduziria só os **1,6%** de lotes com
+sessão estrangeira concorrente — ao custo de descartar o contexto de projeto em
+**71,6%** dos lotes.
 
-**Custo:** mudança em outro repositório, exige ADR no memtier. Vale mesmo sem a
-P5, e a P5 sem a P6 deixa 2,5% dos episódios sem `user` na janela.
+**Custo:** mudança em outro repositório, exige ADR no memtier.
+
+> **Rebaixada em 2026-11-13.** A premissa da rev. 1–4 era que as janelas de
+> "outras sessões" eram poluição. Não são: a janela é do `group_id`, isto é,
+> **do projeto**, e a intenção declarada é memória de **projeto** — porque a
+> ingestão é assíncrona, e memória de sessão não ficaria disponível a tempo.
+> Medido: apenas **1,6%** dos lotes têm sessão estrangeira **concorrente**
+> (±15 min), contra **71,6%** de lotes que recebem contexto útil de outras
+> sessões do mesmo projeto (§8). Escopar por sessão resolveria 1,6% ao custo de
+> descartar o contexto de projeto em 71,6%. **Não vale.**
+
+Se ainda se quiser atacar o resíduo de 1,6%, a via barata é **outra**, sem
+mudança de memtier: a P5 já faz o lote carregar a própria âncora (`user`), o que
+reduz a dependência da janela de 10 de 100% dos lotes para uma minoria. Depois da
+P5, re-medir; com âncora própria presente, a janela vira reforço, não fonte
+primária de contexto.
 
 ### P7 — (rejeitada) Prepend sempre da última mensagem de `user`
 
@@ -578,7 +886,8 @@ mensurável.
 
 Contar só as com texto (`shouldSend`) trava o gatilho numa janela sem texto —
 está registrado em `batch.ts:78-84` e é comportamento pinado por teste. Aumentar
-o número não muda a razão `assistant:user` (8,8:1) nem a poluição entre sessões.
+o número não muda a razão `assistant:user` (8,8:1) nem faz o lote carregar a
+própria âncora — que é o que a P5 corrige.
 
 ---
 
@@ -608,9 +917,31 @@ E8 e E9.
 regressão de dedup? Não muda a conclusão da Parte 1, mas muda a expectativa de
 "quantas expansões o modelo precisa fazer".
 
-**Q6.** A P6 (escopo por sessão) entra como pré-requisito da P5 ou em paralelo?
-Sem ela, a P5 resolve 59,7%→0,1% de *presença* de `user` mas não toca os 15,8%
-de *sessão errada*.
+**Q6.** ~~A P6 (escopo por sessão) entra como pré-requisito da P5?~~
+**RESOLVIDA (2026-11-13):** a premissa estava errada. A janela é do **projeto**
+(`group_id`), o que é intenção declarada, e só **1,6%** dos lotes têm sessão
+estrangeira concorrente. A P6 foi rebaixada a não recomendada (§10/P6). A P5
+resolve a âncora no próprio lote **sem** P6.
+
+**Q7.** ~~Qual estratégia de corte governa o split quando o turno excede
+`batch_size`?~~ **RESOLVIDA (2026-11-13):** cap por **mensagens com conteúdo**,
+default **60**, com split entre mensagens e cabeçalho completo do `user` do
+turno. Especificação na §10.1; justificativa em §10.3.
+
+**Q8 (nova, 2026-11-13).** Migrar o hash para `session+ids+content` (§10.2) antes
+ou depois da P5? Antes é mais seguro (a chave nova já nasce correta e o campo
+`strategy` versiona a transição); depois é menos código em voo. Em ambos os
+casos, o cursor não é tocado.
+
+**Q9 (nova, 2026-11-13).** O que acontece com um turno **grotescamente longo**
+quando a sessão fica idle no meio dele? Com o portão removido (regra 6a), um
+turno de 261 mensagens que ainda está em andamento e tem 60+ acumuladas dispara
+por cap, fecha a fatia e continua no próximo evento — correto. Mas se o turno
+tem **menos** de 60 e não há `user` novo, o lote espera `session.idle`. Se a
+sessão nunca ficar idle (usuário deixa a janela aberta), esse turno fica em
+memória indefinidamente. Opções: (a) aceitar (é o comportamento do ADR-007 hoje);
+(b) adicionar um limite por tempo/idade como gatilho. Não medido; fica para a
+spec de implementação.
 
 ---
 
@@ -660,6 +991,64 @@ de *sessão errada*.
 
 ## Histórico de revisão
 
+- **2026-11-13 — rev. 9 (semântica de `batch_size`).** Corrigida uma imprecisão da
+  rev. 8: `batch_size` **não deixa de existir** — muda de significado, de
+  "quantas linhas ler da sessão" para **"teto de mensagens com conteúdo por
+  episódio"** (default 60). O que cai é apenas o papel de **limiar de gatilho**,
+  porque 91,0% dos turnos têm <20 mensagens de conteúdo e ficariam presos até o
+  `session.idle`. Novo custo medido: **55,3× de amplificação de leitura**
+  (2.047.013 leituras para 36.988 linhas) enquanto o turno está aberto, porque
+  não há cursor a avançar; a spec precisa decidir entre aceitar ou manter cache
+  em memória do turno aberto.
+- **2026-11-13 — rev. 8 (precisões do desenho).** Revisão do dono sobre as
+  regras da P5 revelou duas contradições internas, agora registradas como 6a–6c
+  na §10.1: (a) **o portão por limiar sai** — manter `shouldSend` faria **91,0%**
+  dos turnos esperarem `session.idle`, porque o turno mediano tem 4 mensagens de
+  conteúdo; (b) **o cursor não pode ultrapassar a `user` de fronteira** — a
+  espiada para detectar a fronteira não pode avançar o ponteiro, senão a própria
+  `user` é perdida; (c) **toda fatia repetitiva leva o cabeçalho**, não só a
+  primeira. Documentados os **4 testes que a P5 invalida** (`s3_owner_example_63_20`,
+  `s3_remainder_5`, `batch_threshold`, `ingest_once_below_threshold`): a fixture
+  `genMsgs` (user/assistant 1:1) deixa de representar o corpus real (~9,7:1).
+  Nova **Q9** sobre turno aberto que nunca fica idle.
+- **2026-11-13 — rev. 7 (desenho da P5 decidido).** O dono fechou as regras da
+  Parte 2: **`batch_size` conta mensagens com conteúdo** (critério exato do
+  `readBatch`: `content !== ""`, incluindo o marcador `[session compacted]`);
+  **o turno abre no primeiro `user` com conteúdo** (4,2% dos `user` não têm
+  texto e não servem de âncora); **o split nunca corta dentro de uma mensagem**;
+  a continuação leva o **pedido do turno completo** no topo; **cap default 60**.
+  Especificação na **§10.1**, justificativa do cap na **§10.3**. Corrigida a
+  medição da rev. 6: a contagem anterior (1.584 episódios) descartava as
+  mensagens vazias antes de detectar a fronteira; com a linha do tempo completa o
+  cap 60 dá **1.585 episódios (−23,4%)** e 60 continuações. Q7 resolvida.
+- **2026-11-13 — rev. 6 (semântica da fatia).** Esclarecido, com medição, que
+  `batch_size` conta **linhas de `message`**, não mensagens: 60,2% das linhas
+  lidas não têm `part.text` (o Kilo grava uma linha por passo do assistente;
+  `mode: "code"` tem 63% sem texto). **A fatia não perde conteúdo** — 14.699 de
+  14.699 mensagens com texto aparecem em algum lote. O defeito real é
+  **coesão**: 66,9% dos lotes começam no meio de um turno, 86,9% terminam em
+  `assistant`, 37,1% dos turnos são partidos em >1 lote (p90 3, máx **22**) e
+  **100%** dos lotes sem `user` começam no meio do turno. Isso liga §6 a §7: não
+  são dois sintomas, é um só. Nova §6.1.
+- **2026-11-13 — rev. 5 (correção de premissa + idempotência).** O dono corrigiu
+  a intenção: **memória de projeto, não de sessão** (a ingestão é assíncrona;
+  memória de sessão não ficaria disponível a tempo). Isso derruba a conclusão da
+  §8 da rev. 1–4: a janela de 10 é do `group_id` — **do projeto** — e o que eu
+  chamei de "desambiguação com o projeto errado" é contexto desejado. Medições
+  novas: **1,6%** dos lotes com sessão estrangeira concorrente (±15 min); idade
+  do contexto estrangeiro p50 64 min, 82% em <1 dia; 13,9% de janelas 100%
+  estrangeiras (não 15,8%). **P6 rebaixada** a não recomendada. Detalhada a
+  cadeia do `saga`: plugin não envia → memtier repassa fielmente → graphiti
+  **grava mas não lê** (`retrieve_episodes` chamado sem `saga=`), e o filtro
+  **já existe** na lib (`graph_data_operations.py:96-139`). Limitação do
+  graphiti-core 0.30.2, não bug de plugin nem de memtier. Números da P5
+  refeitos no banco inteiro: **−23,3%** de episódios (não −32%), 0,3% sem `user`
+  (não 0,1%), e o eixo do split é **linhas** (27,5% dos turnos > 20), não
+  mensagens renderizadas (13,0% era corpus A). Nova seção sobre idempotência (hoje §10.2):
+  o cursor — não o hash — é a defesa primária e não muda com a estratégia, logo
+  **migrar não reingere nada**; o hash sob turnos tem 108 lotes afetados (maior
+  grupo 66, `[session compacted]`) e deve ser reforçado para
+  `session+ids+content` (0 colisões). Q6 resolvida; Q7/Q8 abertas.
 - **2026-11-13 — rev. 4 (decisão).** **Parte 1 aprovada e implementada.** O dono
   aprovou a §5.3: texto de gatilho "Expanda quando o fato for load-bearing e o
   bloco não cobrir; senão use o bloco", ordem `episode-facts` → `neighbors` (só
@@ -698,9 +1087,12 @@ de *sessão errada*.
   user); a ordem de expansão é `episode-facts` → `neighbors` (só dependência) →
   `episodes` (só proveniência), por **precisão** (94% vs 80% de fatos de
   domínio), não por preço — os dois custam o mesmo; (b) o defeito do lote não é
-  ausência de `user` (83,2% cobertos pela janela de 10 do graphiti), é
-  **poluição entre sessões** (15,8% de janelas 100%
-  alheias, 63,9% mistas) — e o prepend proposto piora (58,7% de âncoras
+  ausência de `user` (83,2% cobertos pela janela de 10 do graphiti), e **não** é
+  "contexto de outra sessão": a janela é do `group_id`, isto é, **do projeto**, o
+  que é a intenção declarada. O resíduo real é estreito — **1,6%** dos lotes com
+  sessão estrangeira concorrente (±15 min), contra **71,6%** que recebem
+  contexto útil. O prepend proposto é a pior correção (58,7% de âncoras
   duplicados até 21×, staleness p50 de 24 min, +57% de volume). Recomendadas
-  P1/P2 (pull com gatilho e ordem) e P5 (lote alinhado a turno), com P6
-  (escopo por sessão, exige memtier) em paralelo.
+  P1/P2 (pull com gatilho e ordem) e P5 (lote alinhado a turno: **−23,3%** de
+  episódios, 0,3% sem `user`). **P6 rebaixada**: escopar por sessão trocaria
+  1,6% de risco por perda de contexto de projeto em 71,6% dos lotes.
