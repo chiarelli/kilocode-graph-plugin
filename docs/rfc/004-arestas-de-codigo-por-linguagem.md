@@ -1,6 +1,7 @@
 # RFC-004 — Resolução de arestas por linguagem: nenhuma das cinco linguagens navega por completo
 
-**Status:** aberto · **Data:** 2026-11-06 · **Revisão:** 2 (premissas iniciais corrigidas)
+**Status:** **aberto** — nenhuma spec derivada; E10 reservada. Bloqueado pelas decisões Q6, Q7, Q8 e pela nova Q9 (entrega de arestas entre lotes), que exige ADR antes da spec.
+**Data:** 2026-11-06 · **Revisões:** 2 (premissas iniciais corrigidas) · **3 (2026-11-13)** — registra o estado da derivação; achados e medições da rev. 2 inalterados
 **Autor:** verificação empírica (indexer `rust-ast-indexer` + resolução deste plugin, offline, sem escrita no memtier)
 **Componentes afetados:** este plugin — `src/index/edges.ts` (`resolveModule`, `buildIndex`, `buildEdgeIndex`), `src/index/collector.ts`, `src/index/spool.ts`, `src/index/sync-spool.ts`, `src/config.ts`, `src/types.ts` (`CodeChunk`); `rust-ast-indexer` — `rust_indexer/src/adapters/python.rs`, `typescript.rs`, `java.rs`, `go.rs`, `rust.rs`, `rust_indexer/src/domain/resolve.rs`
 **Relacionados:** [RFC-001](001-navegacao-e-integridade-do-grafo-de-codigo.md) (item 3, identidade no RAG) · [RFC-003](003-contrato-de-uso-das-tools-de-navegacao.md) (contrato de uso das tools) · [protocol.md do indexer](../../../rust-ast-indexer/rust_indexer/doc/protocol.md) · [ADR-012 do memtier](../../../graphiti-daemon/docs/adr/012-arestas-de-codigo.md) (contrato das arestas)
@@ -55,6 +56,52 @@ São cinco defeitos independentes, com causas distintas e em repositórios disti
 | E | Homônimos desambiguados (`handler@4`) nunca são alvo de callee | Python/TS/Java/Rust sob `symbol_boundary` | `src/index/edges.ts:173-176,244-247` | média | médio |
 
 **Nenhum dos cinco é bug do memtier.** O servidor grava e navega exatamente as arestas que recebe, e responde 422 quando o emissor manda alvo inexistente — como o ADR-012 D3 manda. A perda acontece antes, na coleta.
+
+## Estado da derivação — 2026-11-13 (rev. 3)
+
+**Nenhuma spec foi derivada ainda.** O número de epic **E10** está livre e
+reservado para esta RFC. Não existe arquivo `specs/e10-*` no repositório.
+
+A derivação foi avaliada e concluída em **duas specs**, porque P2 mora em outro
+repositório e exige reindexação:
+
+| Spec | Repositório | Conteúdo | Reindexação |
+|---|---|---|---|
+| **A** | este plugin | P3, P4, P1 (alias→dono), P5, heurístico Java e a entrega de arestas entre lotes | não |
+| **B** | `rust-ast-indexer` | P2 (`caller_symbol_id` nos 5 adaptadores) | sim + bump de `chunking_fingerprint` |
+
+Três correções que a spec precisa fazer sobre o texto desta RFC, medidas em
+2026-11-06:
+
+1. **P3 vale +46 arestas, não +49.** São 49 *eventos* resolvidos, mas 46 pares
+   `from→to` únicos. A §8 manda contar arestas únicas após dedup.
+2. **A regra de validação do P3 não pode ser "último segmento de `to_module`".**
+   Ela rejeita Go (`example.com/m/b` → `b/lib.go`) e Python
+   (`from pkg.core import compute` → `pkg/core.py`). A regra por **conjunto de
+   segmentos** aceita 48 de 49 no corpus.
+3. **`to_file` não está no contrato publicado** — zero ocorrências em
+   `protocol.md` e em `indexer_spec.md`. A spec precisa pinar a versão do
+   indexer (`860a8a0`) e publicar o campo.
+
+Há ainda **um defeito maior que os cinco desta RFC**, medido fora dela: o
+`sync-spool` não ordena os lotes por dependência, então uma aresta cujo alvo cai
+em lote posterior produz `EdgeTargetNotFound` → 422 → o fallback descarta todas
+as arestas do lote. Num full inicial de repo grande, ~97% das arestas somem
+(batch 100: 4.899 de 204.052 sobrevivem). Ele é **anterior** a P3 na ordem.
+
+### O que trava a escrita da spec
+
+- **Q6** — `symbol_boundary` é invariante do plugin? Se sim, P1 vira
+  documentação; se não, P1 é código.
+- **Q7** — corrigir o falso positivo de `resolve_rust` no indexer, ou validar
+  `to_file` no plugin?
+- **Q8** — homônimos `name@N` como alvo de callee: qual política de preferência?
+- **Q9 (nova)** — como entregar aresta entre lotes: ordem topológica (falha em
+  ciclo), passe final só de arestas com os arquivos reenviados, ou dois passes
+  (chunks depois arestas). **Precisa de ADR antes da spec.**
+
+Falta também commit das fixtures: a reprodutibilidade hoje depende de
+`/tmp/kilo`, que é efêmero.
 
 ## 0. Escopo e método
 
@@ -446,7 +493,17 @@ Ao resolver um callee cujo nome base aparece com sufixo `@N`, preferir (1) defin
 
 P3 é ~10 linhas, dá +49 imports e resolve parte do D. P2 é o maior ganho real, exige reindexação. P1 é latente na config padrão e só vale se `semantic` continuar suportado — e precisa do mapeamento para não derrubar lotes. P4 e P5 são correções de precisão.
 
+> **Correção da rev. 3 (2026-11-13):** esta ordem está **errada por dois
+> motivos**, medidos em 2026-11-06. (1) A entrega de arestas entre lotes (Q9)
+> vem **antes** de P3, porque define se alguma aresta chega ao grafo. (2) P2 não
+> pode ficar na mesma spec de P1: exige reindexação e mora em outro repositório.
+> Além disso, o ganho do P3 é **+46 arestas**, não +49 (49 eventos, 46 pares
+> únicos — a §8 manda contar arestas únicas após dedup).
+
 ## 7. Perguntas abertas
+
+> **Estado em 2026-11-13:** Q1–Q5 respondidas. **Q6, Q7, Q8 e Q9 seguem
+> abertas** e bloqueiam a derivação da spec. Ver "Estado da derivação".
 
 **Q1 (respondida).** O índice do caminho de spool é construído em `sync-spool.ts:121` a partir de `spool.files()`; os símbolos vêm de `spool.ts:166-167`, que lê só `symbol_id`. Portanto P1 precisa mexer em `spool.ts` **e** em `collector.ts`, senão vale só nos testes E2E.
 
@@ -464,6 +521,8 @@ P3 é ~10 linhas, dá +49 imports e resolve parte do D. P2 é o maior ganho real
 
 **Q8 (nova).** Homônimos (`name@N`) devem ser alvo de callee? Se sim, o mapa de alias precisa incluir os ids desambiguados e uma política de preferência (mesmo arquivo → mesmo chunk → primeiro definidor).
 
+**Q9 (nova, rev. 3).** Como entregar aresta cujo alvo cai em lote posterior? Medido em `2026-11-06`: com batch 100 em corpus de 7.294 arquivos, 71 de 73 lotes ficam envenenados por `EdgeTargetNotFound` → 422 → o fallback de `src/client.ts:751-760` descarta todas as arestas do lote; sobrevivem 4.899 de 204.052 (2,4%). Opções: (a) ordem topológica dos lotes (falha em ciclo); (b) passe final só de arestas, com os arquivos reenviados (idempotente por md5, custa requests); (c) dois passes — chunks primeiro, arestas depois. Exige **ADR** antes da spec, e vem **antes** de P3 na ordem de execução.
+
 ## 8. Reprodutibilidade
 
 - Indexer: `rust_indexer/target/release/rust_indexer` com `command: "index_path"`, `options: {extract_imports: true, extract_calls: true, chunking: {strategy, max_lines, overlap_lines, include_context, token_counting}}`.
@@ -472,3 +531,17 @@ P3 é ~10 linhas, dá +49 imports e resolve parte do D. P2 é o maior ganho real
 - Corpus: 27 arquivos Python de `014-zec-laya-trading-bot`, sem `.venv`, indexados com `files: [...]` para excluir dependências.
 - Limitação conhecida: o corpus A é um snapshot congelado e seus arquivos mudaram desde a captura (hash `tests/test_probes_docs.py` diverge); por isso 1.154 ≠ 1.257. Contagens do corpus A servem para comparar com a revisão 1; contagens dos corpora B/C refletem o checkout atual.
 - Toda contagem de "arestas" é sobre arestas **únicas** após deduplicação pela chave de `edges.ts:90-95`, não sobre eventos `call_edge`.
+
+## Histórico de revisão
+
+- **2026-11-06 — rev. 2.** Premissas da rev. 1 corrigidas; cinco defeitos
+  medidos no caminho de produção (`syncSpool`, `symbol_boundary`); P1 reescrito
+  para alias→nó dono.
+- **2026-11-13 — rev. 3 (status).** Nenhuma mudança em achado ou medição.
+  Registra: (a) **nenhuma spec derivada** e E10 reservada; (b) a derivação
+  avaliada em **duas specs** (A neste plugin, B no `rust-ast-indexer`);
+  (c) três correções que a spec precisa fazer sobre o texto desta RFC (P3 vale
+  +46, a regra de validação por último segmento mata Go e Python, `to_file` não
+  está publicado); (d) a **Q9** (entrega de arestas entre lotes, ~97% de perda no
+  full inicial), que exige ADR e vem antes de P3; (e) a ordem sugerida da §6
+  está errada por dois motivos. A RFC **segue aberta**.

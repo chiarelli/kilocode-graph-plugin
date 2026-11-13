@@ -1,6 +1,6 @@
 # RFC-003 — Contrato de uso das tools de navegação no lado do consumidor
 
-**Status:** aberto · **Data:** 2026-10-30 · **Rev. 2: 2026-11-04 — reauditada contra o memtier v1.2.0**
+**Status:** **implementado** — P1–P7 entregues neste plugin pela [E9](../../specs/e9-contrato-de-uso-das-tools-stories.md) (S1–S5, 2026-11-04); P6 já estava fechado pelo memtier v1.2.0. Nenhum achado segue aberto. · **Data:** 2026-10-30 · **Rev. 2: 2026-11-04 — reauditada contra o memtier v1.2.0** · **Rev. 3: 2026-11-13 — status fechado (E9 S1–S5)**
 **Autor:** verificação empírica em runtime (workspace `alfa`, programa `default`, somente leitura)
 **Componentes afetados:** este plugin — `src/hooks/system.ts` (instrução de sistema), `src/inject/memory.ts` (marcadores e dedup), `src/inject/budget.ts` (corte de contagem), `src/client.ts` (`Fact`, `RecallOpts`), `docs/ARCHITECTURE.md`, `docs/adr/006`, `docs/PRD.md`
 **Relacionados:** [RFC-001](001-navegacao-e-integridade-do-grafo-de-codigo.md) (§4 `+N`, §5 navegação de memória, §6 instrução) · [RFC-007 do memtier](../../../graphiti-daemon/docs/rfc/007-integridade-da-navegacao-de-memoria.md) (triagem, decisões D1–D8) · [E17 do memtier](../../../graphiti-daemon/specs/e17-integridade-navegacao-memoria.md) (implementação) · [ADR-006](../adr/006-push-vs-pull-mcp.md) · [ADR-009](../adr/009-limites-por-endpoint-e-piso-de-confianca.md) · [E8](../../specs/e8-stories.md)
@@ -10,19 +10,21 @@
 
 A E8 fechou a identidade no bloco e a instrução de uso. Esta RFC mede o **contrato de uso**: o que a instrução promete, o que o servidor aceita e o que o bloco injeta.
 
-A rev. 1 mediu contra o memtier **v1.1.0** e abriu 6 achados. A rev. 2 remediu contra o **v1.2.0**, que implementou o E17. **Três achados mudaram de estado e um foi refutado.** O que resta:
+A rev. 1 mediu contra o memtier **v1.1.0** e abriu 6 achados. A rev. 2 remediu contra o **v1.2.0**, que implementou o E17. **Três achados mudaram de estado e um foi refutado.**
 
-| # | Achado | Estado na rev. 2 | Severidade | Onde |
+**Estado em 2026-11-13 (rev. 3): todos os achados estão fechados.** A tabela abaixo preserva o texto da rev. 2 e anota, por linha, a story que fechou cada um:
+
+| # | Achado | Estado na rev. 3 (2026-11-13) | Severidade | Onde |
 |---|---|---|---|---|
-| P1 | A instrução anuncia `depth` em `code_neighbors`, que é **fixo em 1** — o modelo que segue a instrução recebe **422** | **aberto** — `depth: 2` → 422 medido no v1.2.0 | alta | `src/hooks/system.ts:80` |
-| P2 | A instrução **não cita** a tool nova `memory_episode_facts` (8ª tool do v1.2.0) e não ensina o caminho `[ep=…]` → fatos | **aberto** — tool existe, instrução ignora | alta | `src/hooks/system.ts:72-87` |
-| P3 | `[ep=… +N]` é beco sem saída: **12,1%** dos fatos têm >1 episódio (máx. 9) e nenhuma tool entrega os demais | **aberto e pior** — `episode-facts` devolve 6 campos **sem** `episodes` | alta | `src/inject/memory.ts:85-94` |
-| P4 | Fatos de texto idêntico ocupam slots do bloco (medido: **1 de 5 = 20%**) | **aberto** — par confirmado no v1.2.0; causa é resolução de entidade | média | `src/inject/memory.ts:85-94` |
-| P5 | Perda silenciosa no caminho até o bloco | **reescopado** — o corte por `maxMemories` **não perde nada na prática medida** (o `limit` do recall já é `maxMemories`, garantia do servidor, não do cliente); a perda invisível é o **dedup do turno** | média | `src/inject/memory.ts:237,367` |
+| P1 | A instrução anuncia `depth` em `code_neighbors`, que é **fixo em 1** — o modelo que segue a instrução recebe **422** | **fechado na E9-S1** (`c54e25d`) — `depth` saiu da instrução | — | `src/hooks/system.ts:80` |
+| P2 | A instrução **não cita** a tool nova `memory_episode_facts` (8ª tool do v1.2.0) e não ensina o caminho `[ep=…]` → fatos | **fechado na E9-S1** — tool citada, com teto de 5 e `next_cursor` | — | `src/hooks/system.ts:72-87` |
+| P3 | `[ep=… +N]` é beco sem saída: **12,1%** dos fatos têm >1 episódio (máx. 9) e nenhuma tool entrega os demais | **fechado na E9-S2** (`a297335`) — um `[ep=…]` por episódio; o `+N` saiu do código | — | `src/inject/memory.ts:85-94` |
+| P4 | Fatos de texto idêntico ocupam slots do bloco (medido: **1 de 5 = 20%**) | **fechado na E9-S3** (`f15ca13`) — colapso de apresentação com todos os ids e a união dos `[ep=…]` | — | `src/inject/memory.ts:85-94` |
+| P5 | Perda silenciosa no caminho até o bloco | **fechado na E9-S4** (`2122e43`) — `received`/`facts`/`lines`/`dropped` no log; `dropped = received - facts` | — | `src/inject/memory.ts:237,367` |
 | P6 | A documentação afirma que `memory_neighbors` é não-dirigido | **fechado pelo v1.2.0** — simetria medida **0% assimétrico** (702 e 155 pares em amostras independentes); a doc passou a estar **correta** | — | `docs/ARCHITECTURE.md:255-258` |
-| P7 | A documentação e o PRD dizem "**7 tools**"; o servidor publica **8** | **aberto** | média | `docs/ARCHITECTURE.md:64,303-307` · `docs/adr/006:31,71-74,88-89` · `docs/PRD.md:120,124` · `tests/e2e/test_e2e_mcp.test.ts:12,126,185` |
+| P7 | A documentação e o PRD dizem "**7 tools**"; o servidor publica **8** | **fechado na E9-S5** (`0f25daa`) — docs e E2E alinhados às 8 tools | — | `docs/ARCHITECTURE.md:64,303-307` · `docs/adr/006:31,71-74,88-89` · `docs/PRD.md:120,124` · `tests/e2e/test_e2e_mcp.test.ts` |
 
-**Nada aqui é bug do memtier.** É texto, formatação, observabilidade e documentação. P1 e P2 são correções de uma instrução que ensina o modelo a errar.
+P1 e P2 eram os de maior severidade — uma instrução que ensinava o modelo a errar.
 
 ### O que a rev. 2 refutou ou fechou
 
@@ -43,7 +45,10 @@ Medições em **2026-11-04**, contra o memtier **v1.2.0** (tag `8a2bfb8`; `opena
 - Amostra: **116 fatos únicos** por 40 consultas de `recall` (`limit: 25`); vizinhança por uuid completo; 2 testes E2E de referência (`bmad-spec PRFAQ distillate`, `contractgen reescreve arquivos-fonte`) para o par duplicado.
 - Nenhuma escrita. Nenhuma ingestão. Nenhum `code_sync`.
 
-## 1. P1 — a instrução ensina o modelo a tomar 422 em `code_neighbors`
+## 1. P1 — a instrução ensina o modelo a tomar 422 em `code_neighbors` — **RESOLVIDO na E9-S1**
+
+> **Estado (2026-11-13):** o texto abaixo é o registro de 2026-11-04 (rev. 1/2).
+> O achado foi fechado na E9; ver §10 para o commit correspondente.
 
 ### Observação
 
@@ -81,7 +86,10 @@ Remover `depth` da linha de `code_neighbors`. O texto final medido está em §6.
 
 ---
 
-## 2. P2 — a instrução não conhece a 8ª tool, nem o caminho `[ep=…] → fatos`
+## 2. P2 — a instrução não conhece a 8ª tool, nem o caminho `[ep=…] → fatos` — **RESOLVIDO na E9-S1**
+
+> **Estado (2026-11-13):** o texto abaixo é o registro de 2026-11-04 (rev. 1/2).
+> O achado foi fechado na E9; ver §10 para o commit correspondente.
 
 ### Observação
 
@@ -128,7 +136,10 @@ Declarar as duas tools e o teto do lote:
 
 ---
 
-## 3. P3 — `+N` no `[ep=…]` não tem caminho de expansão
+## 3. P3 — `+N` no `[ep=…]` não tem caminho de expansão — **RESOLVIDO na E9-S2**
+
+> **Estado (2026-11-13):** o texto abaixo é o registro de 2026-11-04 (rev. 1/2).
+> O achado foi fechado na E9; ver §10 para o commit correspondente.
 
 ### Observação
 
@@ -192,7 +203,10 @@ No default de 5 fatos por turno, o custo esperado é **~64 chars**. No teto de 1
 
 ---
 
-## 4. P4 — fatos duplicados consomem slots do bloco
+## 4. P4 — fatos duplicados consomem slots do bloco — **RESOLVIDO na E9-S3**
+
+> **Estado (2026-11-13):** o texto abaixo é o registro de 2026-11-04 (rev. 1/2).
+> O achado foi fechado na E9; ver §10 para o commit correspondente.
 
 ### Observação
 
@@ -237,7 +251,10 @@ Uma linha, dois ids válidos. O modelo pode expandir por qualquer um; ganha o sl
 
 ---
 
-## 5. P5 — reescopado: o corte por `maxMemories` não perde nada na prática medida; o dedup perde em silêncio
+## 5. P5 — reescopado: o corte por `maxMemories` não perde nada na prática medida; o dedup perde em silêncio — **RESOLVIDO na E9-S4**
+
+> **Estado (2026-11-13):** o texto abaixo é o registro de 2026-11-04 (rev. 1/2).
+> O achado foi fechado na E9; ver §10 para o commit correspondente.
 
 ### Correção da rev. 1
 
@@ -316,7 +333,10 @@ Custo medido com `node`, no mesmo cálculo de `chars` usado pelo teto:
 
 Três parágrafos preservados (o teste `instruction_three_paragraphs` depende disso). `depth` sai da linha de código e continua na de `recall`, onde é válido.
 
-## 7. P7 — a documentação publica 7 tools; o servidor publica 8
+## 7. P7 — a documentação publica 7 tools; o servidor publica 8 — **RESOLVIDO na E9-S5**
+
+> **Estado (2026-11-13):** o texto abaixo é o registro de 2026-11-04 (rev. 1/2).
+> O achado foi fechado na E9; ver §10 para o commit correspondente.
 
 Locais com a contagem **7 tools** (todos verificados por `grep`):
 
@@ -352,7 +372,12 @@ Locais que afirmam o **`+N`** (pertencem a **P3**, não a P7):
 
 ---
 
-## 8. Ordem de execução
+## 8. Ordem de execução — **executada na íntegra**
+
+> **Estado (2026-11-13):** a ordem abaixo foi seguida pela E9 sem desvio. A
+> única inversão registrada é em relação à sugestão anterior (P1+P2 → P5 → P3 →
+> P4 → P7): P5 veio **depois** de P3/P4, porque `lines` e `dropped` só são
+> medíveis após o colapso. A E9 spec registra a inversão na §7 dela.
 
 | Ordem | Item | Custo | Depende de |
 |---|---|---|---|
@@ -366,8 +391,26 @@ P1+P2 podem ir no mesmo delta. P3 e P4 mudam o bloco injetado e pedem E2E com se
 **P5 vem depois de P3/P4**, ao contrário do que a ordem anterior sugeria: o log não pode publicar
 `lines` antes de existir colapso, nem `dropped` antes de `facts` refletir o colapso.
 
-## 9. Decisões abertas
+## 9. Decisões abertas — **todas resolvidas na E9 (2026-11-04)**
 
 1. **`+N` vira "todos os episódios" ou continua existindo?** Recomendação: injetar todos (P3-A). Se o custo for rejeitado, o marcador deve **sair**, não ficar.
+   → **Resolvido na E9-S2** (opção P3-A): injetar todos, um `[ep=…]` por episódio. O `+N` saiu do código.
 2. **Colapsar texto idêntico é aceitável semanticamente?** Dois fatos de mesmo texto podem ter arestas diferentes. Colapsar preserva os dois ids, mas o modelo pode perder a noção de que são dois fatos. Alternativa: manter duas linhas e colapsar só sob pressão de orçamento.
+   → **Resolvido na E9-S3:** colapsar sempre, preservando todos os `[id=…]` e a união dos `[ep=…]`. O risco de mascarar cardinalidade ficou **registrado e aceito** na spec, não mitigado.
 3. **`facts` da observabilidade conta linhas ou itens?** Decidido: `received` = itens, `facts` **continua** = itens (significado histórico preservado), `lines` = linhas do bloco, `dropped = received - facts`.
+   → **Implementado na E9-S4** (`2122e43`).
+
+## 10. Fechamento (2026-11-13, rev. 3)
+
+Verificado no código, nos testes e no histórico de commits:
+
+- `grep -rnF "+N]" src/` → vazio. `grep "primeiro episódio"` nos documentos
+  vivos (`ARCHITECTURE.md`, `PRD.md`, `src/README.md`) → vazio. As ocorrências
+  que restam estão nas próprias RFCs, que são registro histórico datado.
+- Docs e PRD afirmam **8 tools**; `tests/e2e/test_e2e_mcp.test.ts` assere o
+  conjunto exato com `memory_episode_facts`.
+- `ARCHITECTURE.md:255-258` **mantém** a afirmação de não-dirigidade (P6).
+- `TODO(tracer-bullet):` em `src/` → zero.
+
+Commits: P1+P2 `c54e25d`, P3 `a297335`, P4 `f15ca13`, P5 `2122e43`, P7-docs
+`0f25daa`, merge `f49315b`. Nenhum achado desta RFC segue aberto.

@@ -1,19 +1,25 @@
 # RFC-001 — Navegação dos grafos (código e memória) e identidade no RAG injetado
 
-**Status:** aberto · **Data:** 2026-10-16 (rev. 2: itens 4–7; rev. 3: correção da âncora da BFS; rev. 4: item 3 removido — bug do `rust-ast-indexer`; **rev. 5 (2026-10-30): auditoria contra o memtier v1.1.0** — achados 1, 2 e 5 fechados no servidor; decisões de `score`, episódios e `depth` tomadas; §7 = dívida documental)
+**Status:** **implementado** — achados 1, 2 e 5 fechados pelo memtier v1.1.0; achados 3, 4, 6 e §7 entregues neste plugin pela [E8](../../specs/e8-stories.md) (S1–S3) e pela [E9](../../specs/e9-contrato-de-uso-das-tools-stories.md) (S1/S2, que substituiu o `+N` por todos os episódios). Resta apenas o item **5d** (multi-hop de código), adiado no memtier. · **Data:** 2026-10-16 (rev. 2: itens 4–7; rev. 3: correção da âncora da BFS; rev. 4: item 3 removido — bug do `rust-ast-indexer`; rev. 5 (2026-10-30): auditoria contra o memtier v1.1.0; **rev. 6 (2026-11-13): status fechado — itens 3/4/6/§7 entregues nas E8 e E9**)
 **Autor:** verificação empírica em runtime (workspace `workspace-8af22c44`, programa `graphplugin`) + discussão de consumidor (rev. 2)
 **Componentes afetados:** memtier (MCP + `/v1/code/*` + `/v1/recall`), este plugin (contrato de coleta **e** injeção/RAG)
 **Relacionados:** [ADR-006](../adr/006-push-vs-pull-mcp.md) (push vs pull; bloqueio de navegação), [ADR-005](../adr/005-plugin-e-o-coletor.md) (o plugin é o coletor), [ADR-009](../adr/009-limites-por-endpoint-e-piso-de-confianca.md) (orçamento por endpoint), [RFC-004 do memtier](../../../graphiti-daemon/docs/rfc/004-navegacao-do-grafo-de-codigo-mcp-e-neighbors.md) (o que compete ao memtier entregar — M1–M6)
 
 ## Resumo
 
-Seis achados, em ordem de severidade. **Estado em 2026-10-30 (rev. 5):** os
-achados 1, 2 e 5 foram **fechados pelo memtier v1.1.0**; os achados 3, 4 e 6 são
-trabalho do plugin e estão **desbloqueados**.
+Seis achados, em ordem de severidade. **Estado em 2026-11-13 (rev. 6):** os
+achados 1, 2 e 5 foram **fechados pelo memtier v1.1.0**; os achados 3, 4, 6 e a
+dívida documental (§7) foram **entregues neste plugin** pela
+[E8](../../specs/e8-stories.md) (S1–S3) e pela
+[E9](../../specs/e9-contrato-de-uso-das-tools-stories.md) (S1/S2). **Nenhum
+achado desta RFC segue aberto.** O único resíduo é o item **5d** (multi-hop de
+código), que pertence ao memtier e está adiado com medição.
 
 1. **A navegação do grafo de código não é exposta via MCP.** O memtier só publica
    `recall`, `ingest`, `code_search` e `code_sync`. Não há tool de traversal.
-   → **fechado**: 7 tools, incluindo `code_neighbors` (§1).
+   → **fechado**: 7 tools, incluindo `code_neighbors` (§1). O memtier v1.2.0
+   publica **8** (`memory_episode_facts`); a contagem de 7 é o registro do
+   v1.1.0.
 2. **`/v1/code/neighbors` está implementada no servidor, mas é inutilizável na
    prática.** A aresta é gravada, mas o endpoint não devolve vizinhos para nenhum
    identificador que o cliente consegue obter — `code_search` não expõe o `uuid`
@@ -25,13 +31,14 @@ trabalho do plugin e estão **desbloqueados**.
    chega** (a rota remove, §2) e o `score`/`raw_score` também não é injetado.
    Resultado: o modelo recebe texto anônimo — não pode citar, não pode pedir
    expansão, não pode calibrar confiança.
-   → **pendente (plugin)**. Decidido: injetar `uuid` completo; **não** injetar
-   `score` (§3). O `uuid` de código agora chega — só falta o plugin usá-lo.
+   → **feito na E8-S1** (2026-10-30): `uuid` completo injetado em memória e em
+   código; `score` **não** injetado, por decisão (§3).
 4. **`episodes` é calculado no servidor e descartado pelo plugin.** Sem ele não há
    âncora do fato até o episódio de origem — logo não há expansão para o texto
    original que gerou a memória.
-   → **pendente (plugin)**. A rota existe desde o v1.1.0. Decidido: primeiro
-   episódio + marcador `+N` (§4).
+   → **feito na E8-S1** (2026-10-30): `episodes` em `Fact` e marcador
+   `[ep=…]`. O `+N` original foi **substituído** na E9-S2 (2026-11-04) por um
+   `[ep=…]` por episódio (§4).
 5. **Não existe navegação de memória.** Só `neighbors` de *código*. O `recall`
    aceita BFS (`depth` 1–3), mas ela é **enraizada na query**, não em um nó: não
    há campo `uuid` no body, então não dá para pedir "expanda este item". O
@@ -42,15 +49,15 @@ trabalho do plugin e estão **desbloqueados**.
 6. **O plugin não instrui o modelo a usar o memtier.** O bloco de RAG entra no
    turno sem dizer ao modelo que existe um grafo consultável. O modelo trata o
    contexto como estático.
-   → **pendente (plugin)**. O bloqueio "não anunciar tool inexistente" caiu (§6).
+   → **feito na E8-S2** (2026-10-30): hook `system.transform` deriva a
+   instrução do estado real. Reescrita na E9-S1 (2026-11-04) para citar só
+   parâmetro executável e a 8ª tool (§6).
 
 Os itens 1, 2 e 5 eram **lacuna/contrato** — resolvidos no memtier. Os itens 3, 4
-e 6 são **trabalho do plugin** (consumir o que já chega no fio e instruir o
-modelo), com custo baixo. O item 3 estava **bloqueado pela metade** para código
-porque o `uuid` não chegava; **não está mais** (§2).
-
-A **§7** registra a dívida documental que precisa cair junto: README, ADR-006,
-`ARCHITECTURE.md` e um E2E ainda afirmam "4 tools" e "navegação travada".
+e 6 eram **trabalho do plugin** (consumir o que já chega no fio e instruir o
+modelo) e foram entregues na E8 e na E9. A **§7** registrava a dívida
+documental (README, ADR-006, `ARCHITECTURE.md` e um E2E afirmando "4 tools" e
+"navegação travada"); ela foi paga na E8-S3 e na E9-S5.
 
 ---
 
@@ -91,10 +98,11 @@ code_neighbors  memory_episodes  memory_neighbors
 (`workspace`, `program`, `uuid`, `direction`, `edge_kind`, `depth`, `limit`) e
 capability `read`. **O lado memtier desta RFC está fechado.**
 
-**O que resta é trabalho do plugin:** o ADR-006 prevê que ele herde a tool sem
-código novo (o registro do MCP é por servidor, não por tool), mas a documentação
-que declara a navegação "travada" precisa cair — ver §7 (dívida documental) e o
-encaminhamento.
+**O que restava era trabalho do plugin:** o ADR-006 prevê que ele herde a tool
+sem código novo (o registro do MCP é por servidor, não por tool), e a
+documentação que declarava a navegação "travada" precisava cair — ver §7 (dívida
+documental) e o encaminhamento. *(Registro de 2026-10-30; a dívida foi paga na
+E8-S3 e na E9-S5.)*
 
 ---
 
@@ -206,7 +214,11 @@ caminho correto é o memtier expor a tool.
 
 ---
 
-## 3. O bloco de RAG injetado não carrega identidade (`uuid`) nem relevância (`score`)
+## 3. O bloco de RAG injetado não carrega identidade (`uuid`) nem relevância (`score`) — **RESOLVIDO na E8-S1**
+
+> **Estado (2026-11-13):** o texto abaixo é o registro de 2026-10-16. Entregue
+> na E8-S1 (`2ac738c`): `uuid` completo no bloco de memória e de código;
+> `score` **não** injetado, por decisão registrada em §3.
 
 ### Observação
 
@@ -256,7 +268,8 @@ O modelo recebe conteúdo sem âncora nem calibração:
    modelo a decidir se vale reformular. Exige decidir **formato** (número cru,
    bucket qualitativo, ou ambos) — ver decisão abaixo.
 3. **Injetar o `uuid` de código.** O memtier v1.1.0 já o expõe como 9º campo de
-   `code_search` (ver §7); falta só o plugin declarar e formatar o campo.
+   `code_search` (ver §7); *falta só o plugin declarar e formatar o campo* —
+   **feito na E8-S1**.
 4. **Prefixar cada bloco com uma linha de uso** que explique a semântica do id —
    sem isso, `[id=…]` é um número sem significado para o modelo.
 
@@ -297,7 +310,11 @@ que o bloco não contém `score`.
 
 ---
 
-## 4. `episodes` é calculado e descartado — sem âncora do fato até a origem
+## 4. `episodes` é calculado e descartado — sem âncora do fato até a origem — **RESOLVIDO na E8-S1, revisado na E9-S2**
+
+> **Estado (2026-11-13):** o texto abaixo é o registro de 2026-10-16. Entregue
+> na E8-S1 (`2ac738c`), e o marcador `+N` foi substituído na E9-S2 (`a297335`)
+> por um `[ep=…]` por episódio.
 
 ### Observação
 
@@ -556,7 +573,11 @@ D6). O cliente encadeia 2 chamadas quando precisar.
 
 ---
 
-## 6. O plugin não instrui o modelo a usar o memtier
+## 6. O plugin não instrui o modelo a usar o memtier — **RESOLVIDO na E8-S2, revisado na E9-S1**
+
+> **Estado (2026-11-13):** o texto abaixo é o registro de 2026-10-16. Entregue
+> na E8-S2 (`1ed7b2a`, hook `system.transform`) e reescrito na E9-S1
+> (`c54e25d`).
 
 ### Observação
 
@@ -606,10 +627,12 @@ quando a resposta correta exigiria navegar.
 A dúvida era "anunciar tool que não existe". Ela **deixou de existir**: o
 v1.1.0 publica as 7 tools, então as três de navegação podem ser anunciadas.
 
-O que resta é a **derivação do estado real** (proposta 2): `code_search`/
+O que restava era a **derivação do estado real** (proposta 2): `code_search`/
 `code_neighbors` só fazem sentido com `inject.code_enabled`; anunciar o que o
 deploy não expõe continua sendo um tiro no pé. A instrução deve ser montada a
-partir do estado efetivo, não de uma lista fixa.
+partir do estado efetivo, não de uma lista fixa. *(Entregue na E8-S2; a
+derivação usa `code_index.enabled`, e não `inject.code_enabled` — ver a correção
+push×pull na [E8](../../specs/e8-stories.md).)*
 
 Ponto de atenção medido: o **MCP é registrado por servidor**, não por tool
 (`src/mcp/register.ts`). O plugin não escolhe quais tools aparecem — quem roda o
@@ -624,7 +647,10 @@ registrado realmente expõe.
 
 ---
 
-## 7. A documentação do plugin contradiz o memtier v1.1.0
+## 7. A documentação do plugin contradiz o memtier v1.1.0 — **RESOLVIDO na E8-S3 e na E9-S5**
+
+> **Estado (2026-11-13):** o texto abaixo é o registro de 2026-10-16. Entregue
+> na E8-S3 (`a71344b`) e fechado na E9-S5 (`0f25daa`, 8 tools).
 
 ### Observação
 
@@ -669,7 +695,8 @@ Oito pontos afirmam o oposto do que o servidor faz hoje. Seis são
 ### Aceite
 
 `rg` pelos cinco pontos não devolve afirmação desatualizada, e o E2E falha se
-uma das 7 tools sumir.
+uma das tools sumir. **Aceite entregue na E8-S3 e na E9-S5, já com as 8 tools
+(v1.2.0).**
 
 ---
 
@@ -706,13 +733,15 @@ uma das 7 tools sumir.
 
 ## Encaminhamento
 
-> **Todo o lado memtier está fechado no v1.1.0.** O que resta é plugin, exceto
-> onde indicado. Itens riscados foram entregues ou descartados.
+> **Todo o lado memtier está fechado no v1.1.0 e todo o lado deste plugin foi
+> entregue.** Itens riscados foram entregues ou descartados; só o item **5d**
+> (multi-hop de código) segue adiado, e pertence ao memtier.
 >
-> **Especificado na E8:** [`specs/e8-stories.md`](../../specs/e8-stories.md)
-> cobre os itens 3a, 3b, 4a, 6, 8 e 9 (identidade no bloco + instrução de
-> sistema). A S1 é o item 3a/3b/4a/8; a S2 é o item 6; a S3 fecha com os E2E de
-> ida-e-volta e o item 9.
+> **Entregue na E8** ([`specs/e8-stories.md`](../../specs/e8-stories.md)): itens
+> 3a, 3b, 4a, 6, 8 e 9 (identidade no bloco + instrução de sistema). A S1 é o
+> item 3a/3b/4a/8; a S2 é o item 6; a S3 fecha com os E2E de ida-e-volta e o
+> item 9. O marcador `+N` do item 4a foi depois substituído na E9-S2 por um
+> `[ep=…]` por episódio.
 
 | Item | Dono | Ação |
 |---|---|---|
@@ -731,3 +760,18 @@ uma das 7 tools sumir.
 | ~~7. Dívida documental~~ | ~~plugin~~ | **feito na E8-S3** — README, ADR-006, ARCHITECTURE (§2/§3/§5/§6), PRD e o E2E do MCP corrigidos; `rg "travada\|4 tools"` = 0 |
 | ~~8. Dedup do turno~~ | ~~plugin · E8~~ | **feito na E8-S1** — `factKey` usa uuid validado, fallback `text:` |
 | ~~9. E2E `chunkUuid`~~ | ~~plugin · E8~~ | **feito na E8-S3** — uuid lido de `code_search`; fórmula `uuid5` apagada (`rg "chunkUuid" tests/` = 0) |
+
+---
+
+## Histórico de revisão
+
+- **2026-11-13 (rev. 6) — status fechado.** Verificado no código e no histórico
+  de commits: E8-S1 (`2ac738c`), E8-S2 (`1ed7b2a`), E8-S3 (`a71344b`, merge
+  `90b799b`), E9-S1 (`c54e25d`), E9-S2 (`a297335`), E9-S3 (`f15ca13`), E9-S4
+  (`2122e43`), E9-S5 (`0f25daa`). Os itens 3, 4, 6 e §7 estão entregues e o
+  `Encaminhamento` já os riscava; o cabeçalho e o `Resumo` ainda diziam
+  "pendente (plugin)" e entrada do índice dizia "aberto". Corrigido aqui.
+  **Mudança de escopo registrada:** o marcador `+N` do item 4a foi substituído
+  pelo `[ep=…]` por episódio na E9-S2; a redação original fica no histórico.
+  O item 5d (multi-hop de código) permanece adiado e **não** é escopo deste
+  plugin.
