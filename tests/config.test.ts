@@ -312,11 +312,52 @@ test("config_ingest_env: `KILOCODE_GRAPH_INGEST_*` são honradas end-to-end", ()
   assert.equal(cfg.ingest.timeout_ms, 9000);
 });
 
+test("config_ingest_turn_max_age: default 1.800.000 ms (30 min, E4-S7d)", () => {
+  clearEnv();
+  assert.equal(loadConfig().ingest.turn_max_age_ms, 1_800_000);
+});
+
+test("config_ingest_turn_max_age_invalid: 0/negativo/inválido/fracionário ⇒ default", () => {
+  clearEnv();
+  for (const bad of ["0", "-5", "abc", "2.5"]) {
+    process.env.KILOCODE_GRAPH_INGEST_TURN_MAX_AGE_MS = bad;
+    assert.equal(
+      loadConfig().ingest.turn_max_age_ms,
+      1_800_000,
+      `turn_max_age_ms=${bad} cai no default (nunca "desliga")`,
+    );
+  }
+});
+
+test("config_ingest_turn_max_age_clamp: >7 dias ⇒ clamp em 604.800.000 e loga", () => {
+  clearEnv();
+  const lines: string[] = [];
+  __setLogSink((l) => lines.push(l));
+  try {
+    process.env.KILOCODE_GRAPH_INGEST_TURN_MAX_AGE_MS = "999999999";
+    assert.equal(loadConfig().ingest.turn_max_age_ms, 7 * 24 * 60 * 60 * 1000);
+    assert.ok(
+      lines.some((l) => l.includes("turn_max_age_ms") && l.includes("clamp")),
+      "o clamp é logado (setTimeout de 32 bits dispararia já)",
+    );
+  } finally {
+    __setLogSink(null);
+    clearEnv();
+  }
+});
+
+test("config_ingest_turn_max_age_env: valor válido é honrado", () => {
+  clearEnv();
+  process.env.KILOCODE_GRAPH_INGEST_TURN_MAX_AGE_MS = "900000";
+  assert.equal(loadConfig().ingest.turn_max_age_ms, 900_000);
+});
+
 test("config_state_from_batch: `configStateFrom` repassa `batch_size` (teto por episódio)", () => {
   clearEnv();
   const cfg = loadConfig();
-  const state = configStateFrom(cfg) as { ingest: { batch_size: number } };
+  const state = configStateFrom(cfg) as { ingest: { batch_size: number; turn_max_age_ms: number } };
   assert.equal(state.ingest.batch_size, 60);
+  assert.equal(state.ingest.turn_max_age_ms, 1_800_000, "turn_max_age_ms também repassa");
   // E o valor explícito também atravessa.
   process.env.KILOCODE_GRAPH_INGEST_BATCH_SIZE = "42";
   const state2 = configStateFrom(loadConfig()) as { ingest: { batch_size: number } };

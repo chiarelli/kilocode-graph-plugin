@@ -211,14 +211,22 @@ resolveRuntimeDbPath(env?): string  // <Path.data>/kilo.db do runtime (síncrono
 //   + `/kilo`; regra `KILO_DB` (absoluto/`:memory:`/relativo). O plugin roda
 //   in-process e herda `process.env`. NUNCA deriva de `Path.state` (o banco vive
 //   em DATA, e `/path` só expõe `state`). Sem I/O: não bloqueia o boot.
-readBatch(backend, sessionId, cursor, limit, onPoison?): ReadBatch
-//   cursor = { last_ts, last_id } — (time_created, id), SEM OFFSET (ADR-008);
-//   lança `IngestReadError` em falha transitória (não avança o cursor).
+readTurn(backend, sessionId, cursor, limits, onPoison?): TurnRead
+//   Unidade de parada = fronteira de TURNO (E4-S7a), não um LIMIT de linhas.
+//   `last` inclui a cauda sem conteúdo e exclui a `user` de fronteira.
+//   Devolve `opener`/`isContinuation`/`closed`/`more`.
+isExhausted(backend, sessionId, cursor): boolean   // fim da sessão (query vazia)
+findTurnOpener(backend, sessionId, cursor): IngestMessage | null
+cursorBefore(backend, sessionId, message): SessionCursor
+readBatch(...)  // @deprecated: janela de linhas; removida na E4-S7e
 
 // batch.ts — puro.
-buildBatch(messages, sessionId): { body, hash, referenceTime } // reference_time = msg + atual
+buildBatch(messages, sessionId, opener?, isContinuation?): Batch // reference_time = msg + atual
 batchHash(messages, sessionId): string   // djb2 session\0firstId\0lastId\0role\0content
-shouldSend(rows, batchSize): boolean                 // limiar por LINHAS
+renderBody(messages, opener?, isContinuation?): string  // continuação leva o pedido no topo
+renderBodyWithinLimit(messages, opener, isContinuation): { body, truncatedChars }
+//   MAX_SLICE_BYTES = 49.152 (teto de split); MAX_BODY_BYTES = 65.536 (teto do
+//   servidor); cabeçalho é truncado com marca se não couber.
 
 // state.ts — .kilo/graph-ingest.json (write+rename atômico).
 loadState(path, readFile?, onReset?): IngestState     // L-3: reset é logado

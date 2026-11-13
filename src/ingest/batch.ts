@@ -227,20 +227,3 @@ export function buildBatch(
     referenceTime: latestReferenceTime(messages),
   };
 }
-
-/**
- * Limiar do gatilho `message.updated`: só envia quando o banco tem lote **cheio**
- * (`rows >= batchSize`). Abaixo do limiar, nada é enviado — o resto é drenado no
- * `session.idle` (E4-S3).
- *
- * `rows` é o nº de **LINHAS** lidas (`message`), não de mensagens com texto —
- * sanção do ADR-007 §4.4 ("pendentes" = mensagens da sessão menos o cursor) e
- * idêntico ao antecessor (`messagesFromDb` lê linhas; `buildBatchItems` descarta
- * as sem texto **depois**). Contar só as com texto travaria o gatilho numa janela
- * sem texto. Consequência medida no `kilo.db` real (assistant:user ≈ 18:1; só
- * 7.998/16.728 linhas têm `text`): uma janela de 20 linhas costuma render ~2
- * mensagens no episódio — comportamento do antecessor, pinado por teste.
- */
-export function shouldSend(rows: number, batchSize: number): boolean {
-  return batchSize > 0 && rows >= batchSize;
-}

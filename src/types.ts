@@ -352,6 +352,12 @@ export interface Config {
      * Não é mais limiar de gatilho nem contagem de linhas lidas.
      */
     batch_size: number;
+    /**
+     * Idade que fecha um turno aberto (E4-S7d; default 1.800.000 = 30 min).
+     * Nunca "desliga": 0/negativo/inválido cai no default; acima de 7 dias é
+     * clampado (o `setTimeout` do Node dispararia imediatamente).
+     */
+    turn_max_age_ms: number;
     /** Teto de hashes de lote por workspace (L-2; default 5000). */
     max_hashes: number;
     /** Timeout do `/v1/ingest` (ms; default 15000). */

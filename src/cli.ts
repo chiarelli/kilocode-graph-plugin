@@ -318,6 +318,7 @@ async function runIngestSessions(
       cfg: {
         enabled: true,
         batch_size: config.ingest.batch_size,
+        turn_max_age_ms: config.ingest.turn_max_age_ms,
         max_hashes: config.ingest.max_hashes,
       },
       statePath: join(dir, INGEST_STATE_REL_PATH),

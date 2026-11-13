@@ -165,7 +165,7 @@ Convenções válidas para todas as epics:
 - [x] **E4-S7a** — `readTurn` com `opener`/`isContinuation` (substitui `header`) + `isExhausted`: unidade de turno, contagem por conteúdo, `last` inclui a **cauda sem conteúdo** (espiada ≠ consumida); `readBatch` fica como wrapper `@deprecated` até a S7e
 - [x] **E4-S7b** — Estado versionado (`strategy`) + hash `session+ids+content`; migração: `loadState`/`emptyState` preservam `strategy`, cursor recua ao **abridor do turno** (turno herdado) e o log da migração fica **fora** do `onReset`
 - [x] **E4-S7c** — Split por teto de mensagens (60) e de bytes (`MAX_SLICE_BYTES = 49.152`, medido em `Buffer.byteLength`), nunca dentro de uma mensagem; `renderBody(messages, opener, isContinuation)`; cabeçalho truncado acima de 65536; repasse de config em `types.ts`/`configStateFrom`/`index.ts`/`cli.ts`
-- [ ] **E4-S7d** — Fim do limiar (`shouldSend` removido) + flush por idade de 30 min: matriz `drainAll`×`closedByAge`, timer na closure do hook (por workspace), `pendingDrain` como `Map` com flag de idade, clamp de 7 dias em `turn_max_age_ms`
+- [x] **E4-S7d** — Fim do limiar (`shouldSend` removido) + flush por idade de 30 min: matriz `drainAll`×`closedByAge`, timer na closure do hook (por workspace), `pendingDrain` como `Map` com flag de idade, clamp de 7 dias em `turn_max_age_ms`
 - [ ] **E4-S7e** — Fechamento: E2E, fixture realista (`genTurns` com descritores, `genMsgs` 1:1 invalidada), tabela de superfície (16 pontos), 12 testes de `readBatch` direto migrados, remoção final do wrapper, docs, zero marcadores
 
       **DECIDIDO (2026-10-15):** batch por **VALOR de config** (não por mensagem);

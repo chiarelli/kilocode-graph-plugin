@@ -210,6 +210,7 @@ const plugin = async (ctx: PluginCtx, options?: PluginOptions) => {
     cfg: {
       enabled: config.ingest.enabled,
       batch_size: config.ingest.batch_size,
+      turn_max_age_ms: config.ingest.turn_max_age_ms,
       max_hashes: config.ingest.max_hashes,
     },
     dbPath,

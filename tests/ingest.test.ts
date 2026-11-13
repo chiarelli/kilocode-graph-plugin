@@ -25,7 +25,6 @@ import {
   MAX_SLICE_BYTES,
   renderBody,
   renderBodyWithinLimit,
-  shouldSend,
   utf8Bytes,
 } from "../src/ingest/batch.ts";
 import {
@@ -328,11 +327,11 @@ test("batch_reference_time_empty: lote sem timestamp válido lança", () => {
   assert.throws(() => latestReferenceTime([]), /time_created/);
 });
 
-test("batch_threshold: só envia com o lote CHEIO (rows >= batch)", () => {
-  assert.equal(shouldSend(19, 20), false);
-  assert.equal(shouldSend(20, 20), true);
-  assert.equal(shouldSend(25, 20), true);
-  assert.equal(shouldSend(0, 20), false);
+test("s7d_shouldSend_gone: o limiar por linhas não existe mais (decisão 1)", async () => {
+  // A remoção é o critério de aceite da história; o `rg` correspondente roda no
+  // fechamento (S7e). Aqui o teste garante que ninguém reintroduziu a export.
+  const mod = (await import("../src/ingest/batch.ts")) as Record<string, unknown>;
+  assert.equal("shouldSend" in mod, false);
 });
 
 // ---------------------------------------------------------------------------
@@ -1041,6 +1040,337 @@ test("hook_repassa_batch_size: o hook aplica o teto recebido (60 ⇒ fatias de 6
   }
 });
 
+// ---------------------------------------------------------------------------
+// E4-S7d — fim do limiar; flush por idade; ciclo de vida do timer
+// ---------------------------------------------------------------------------
+
+/** Cria um hook com um turno aberto já visto. */
+function ageHook(opts: {
+  statePath: string;
+  rows: FakeMsg[];
+  turn_max_age_ms?: number;
+  lock?: Set<string>;
+}) {
+  const { client, calls } = stubClient(async () => ({ job_id: "j" }));
+  const hooks = ingestHook({
+    cfg: {
+      enabled: true,
+      batch_size: 60,
+      turn_max_age_ms: opts.turn_max_age_ms ?? 1_800_000,
+      max_hashes: 5000,
+    },
+    dbPath: "ignored",
+    statePath: opts.statePath,
+    client,
+    backend: makeBackend(opts.rows),
+    lock: opts.lock,
+  });
+  return { hooks, calls };
+}
+
+/** Timers vivos do hook (o `dispose` zera). */
+function timersOf(hooks: { __timers: Map<string, unknown> }): Map<string, unknown> {
+  return hooks.__timers;
+}
+
+test("s7d_drain_sends_open: turno aberto + drainAll ⇒ envia", async () => {
+  const { statePath, cleanup } = tmpState();
+  try {
+    const backend = makeBackend(
+      genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]).rows,
+    );
+    const { client, calls } = stubClient(async () => ({ job_id: "j" }));
+    const outcome = await ingestOnce(rt(statePath, client), backend, "ses_a", true);
+    assert.equal(outcome.sent, true);
+    assert.equal(calls.length, 1);
+  } finally {
+    cleanup();
+  }
+});
+
+test("s7d_drain_all_closed_slices: turno de 130 msgs, drainAll=false ⇒ 3 fatias numa chamada", async () => {
+  const { statePath, cleanup } = tmpState();
+  try {
+    const backend = makeBackend(
+      genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 129 }] }]).rows,
+    );
+    const { client, calls } = stubClient(async () => ({ job_id: "j" }));
+    await runIngest(rt(statePath, client, { batch_size: 60 }), backend, "ses_a", false);
+    assert.equal(calls.length, 3);
+  } finally {
+    cleanup();
+  }
+});
+
+test("s7d_drain_terminates_on_exhausted: turno só-de-tool ⇒ dreno termina", async () => {
+  const { statePath, cleanup } = tmpState();
+  try {
+    // Conteúdo já consumido; restam SÓ linhas `tool`.
+    const rows = genTurns([
+      { opener: { text: "pedido" }, assistants: [{ count: 1 }], nonContent: [{ count: 5 }] },
+    ]).rows;
+    saveState(statePath, {
+      strategy: "turn-v1",
+      sessions: { ses_a: { last_ts: 1001, last_id: "msg_001" } },
+      sentBatchHashes: [],
+      sentBatches: [],
+    });
+    const { client, calls } = stubClient(async () => ({ job_id: "j" }));
+    const outcomes = await runIngest(rt(statePath, client), makeBackend(rows), "ses_a", true);
+    assert.equal(calls.length, 0, "nada a enviar");
+    assert.equal(outcomes.at(-1)!.cursorAdvanced, true, "o cursor avançou na cauda");
+    // E a próxima passada já está esgotada (não gira).
+    const again = await runIngest(rt(statePath, client), makeBackend(rows), "ses_a", true);
+    assert.equal(again[0]!.exhausted, true);
+    assert.deepEqual(again.map((o) => o.rows), [0], "termina na 1ª passada vazia");
+  } finally {
+    cleanup();
+  }
+});
+
+test("s7d_age_flush: turno aberto com idade CURTA ⇒ o setTimeout real dispara e envia", async () => {
+  // Sem relógio injetado: idade de 40 ms e o timer do Node é quem dispara.
+  // Só assim o cálculo do DELAY é exercitado (com disparo manual, um delay
+  // errado — ou `Infinity` — passaria).
+  const { statePath, cleanup } = tmpState();
+  try {
+    const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]);
+    const { hooks, calls } = ageHook({ statePath, rows, turn_max_age_ms: 40 });
+    await hooks.event({
+      event: { type: "message.updated", properties: { info: { sessionID: "ses_a" } } },
+    });
+    await waitFor(() => timersOf(hooks).has("ses_a"), 5000);
+    assert.equal(calls.length, 0, "turno aberto não sai por message.updated");
+    await waitFor(() => calls.length >= 1, 5000);
+    hooks.dispose();
+  } finally {
+    cleanup();
+  }
+});
+
+test("s7d_age_under_limit: idade longa ⇒ não envia na janela e o delay restante é ~30 min", async () => {
+  const { statePath, cleanup } = tmpState();
+  try {
+    const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]);
+    const { hooks, calls } = ageHook({ statePath, rows, turn_max_age_ms: 1_800_000 });
+    await hooks.event({
+      event: { type: "message.updated", properties: { info: { sessionID: "ses_a" } } },
+    });
+    await waitFor(() => timersOf(hooks).has("ses_a"), 5000);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(calls.length, 0, "não venceu, não envia");
+    assert.equal(timersOf(hooks).size, 1, "o timer segue armado");
+    const left = hooks.__delayLeft("ses_a");
+    assert.ok(left > 1_700_000, `delay restante ${left} ms ≈ 30 min (não disparo imediato)`);
+    hooks.dispose();
+  } finally {
+    cleanup();
+  }
+});
+
+test("s7d_timer_unref: o timer de idade não segura o processo", async () => {
+  const { statePath, cleanup } = tmpState();
+  try {
+    const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]);
+    const { hooks } = ageHook({ statePath, rows });
+    await hooks.event({
+      event: { type: "message.updated", properties: { info: { sessionID: "ses_a" } } },
+    });
+    await waitFor(() => timersOf(hooks).has("ses_a"), 5000);
+    const entry = timersOf(hooks).get("ses_a") as { timer: NodeJS.Timeout };
+    assert.equal(entry.timer.hasRef(), false, "unref obrigatório");
+    hooks.dispose();
+  } finally {
+    cleanup();
+  }
+});
+
+test("s7d_timer_rearmed_not_duplicated: 2 passadas ⇒ 1 timer e `turnStartedAt` preservado", async () => {
+  const { statePath, cleanup } = tmpState();
+  try {
+    const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]);
+    const { hooks } = ageHook({ statePath, rows });
+    const ev = { event: { type: "message.updated", properties: { info: { sessionID: "ses_a" } } } };
+    await hooks.event(ev);
+    await waitFor(() => timersOf(hooks).has("ses_a"), 5000);
+    const first = (timersOf(hooks).get("ses_a") as { timer: NodeJS.Timeout }).timer;
+    const startedFirst = (timersOf(hooks).get("ses_a") as { turnStartedAt: number }).turnStartedAt;
+    await hooks.event(ev);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(timersOf(hooks).size, 1, "nunca 2 timers para a mesma sessão");
+    assert.notEqual(
+      (timersOf(hooks).get("ses_a") as { timer: NodeJS.Timeout }).timer,
+      first,
+      "o anterior foi cancelado e substituído",
+    );
+    // `turnStartedAt` PRESERVADO: rearmar não pode renovar a idade, senão um
+    // turno com tráfego contínuo nunca venceria (starvation).
+    assert.equal(
+      (timersOf(hooks).get("ses_a") as { turnStartedAt: number }).turnStartedAt,
+      startedFirst,
+      "o rearme preserva o início do turno",
+    );
+    hooks.dispose();
+  } finally {
+    cleanup();
+  }
+});
+
+test("s7d_timer_cleared_on_close: turno fecha ⇒ timer cancelado", async () => {
+  const { statePath, cleanup } = tmpState();
+  try {
+    const { rows } = genTurns([
+      { opener: { text: "p1" }, assistants: [{ count: 2 }] },
+      { opener: { text: "p2" }, assistants: [{ count: 2 }] },
+    ]);
+    const { hooks, calls } = ageHook({ statePath, rows });
+    await hooks.event({
+      event: { type: "message.updated", properties: { info: { sessionID: "ses_a" } } },
+    });
+    await waitFor(() => timersOf(hooks).has("ses_a"), 5000);
+    await hooks.event({ event: { type: "session.idle", properties: { sessionID: "ses_a" } } });
+    await waitFor(() => timersOf(hooks).size === 0, 5000);
+    assert.ok(calls.length >= 1);
+    hooks.dispose();
+  } finally {
+    cleanup();
+  }
+});
+
+test("s7d_dispose_clears_timers: dispose com turno aberto ⇒ nenhum timer vivo", async () => {
+  const { statePath, cleanup } = tmpState();
+  try {
+    const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]);
+    const { hooks } = ageHook({ statePath, rows });
+    await hooks.event({
+      event: { type: "message.updated", properties: { info: { sessionID: "ses_a" } } },
+    });
+    await waitFor(() => timersOf(hooks).size === 1, 5000);
+    hooks.dispose();
+    assert.equal(timersOf(hooks).size, 0);
+  } finally {
+    cleanup();
+  }
+});
+
+test("s7d_no_timer_without_pending: sessão sem pendência ⇒ nenhum timer", async () => {
+  const { statePath, cleanup } = tmpState();
+  try {
+    const { hooks } = ageHook({ statePath, rows: [] });
+    await hooks.event({
+      event: { type: "message.updated", properties: { info: { sessionID: "ses_a" } } },
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(timersOf(hooks).size, 0, "sessão ociosa não ganha timer perpétuo");
+    hooks.dispose();
+  } finally {
+    cleanup();
+  }
+});
+
+test("s7d_timer_per_workspace: 2 hooks com statePaths distintos não compartilham timer", async () => {
+  const a = tmpState();
+  const b = tmpState();
+  try {
+    const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]);
+    const ha = ageHook({ statePath: a.statePath, rows });
+    const hb = ageHook({ statePath: b.statePath, rows });
+    const ev = { event: { type: "message.updated", properties: { info: { sessionID: "ses_a" } } } };
+    await ha.hooks.event(ev);
+    await hb.hooks.event(ev);
+    await waitFor(() => timersOf(ha.hooks).size === 1 && timersOf(hb.hooks).size === 1, 5000);
+    const ta = (timersOf(ha.hooks).get("ses_a") as { timer: NodeJS.Timeout }).timer;
+    const tb = (timersOf(hb.hooks).get("ses_a") as { timer: NodeJS.Timeout }).timer;
+    assert.notEqual(ta, tb, "timers são por hook (workspace), não globais");
+    assert.equal((timersOf(ha.hooks).get("ses_a") as { statePath: string }).statePath, a.statePath);
+    ha.hooks.dispose();
+    hb.hooks.dispose();
+    assert.equal(timersOf(ha.hooks).size, 0);
+    assert.equal(timersOf(hb.hooks).size, 0);
+  } finally {
+    a.cleanup();
+    b.cleanup();
+  }
+});
+
+test("s7d_pending_drain_keeps_age_flag: o pedido consolidado fecha o turno aberto", async () => {
+  // O `idle` chega durante uma passada de `message.updated` (trava ocupada). O
+  // pedido consolidado carrega `closedByAge` e o turno ABERTO só sai por causa
+  // disso — se o flag se perdesse, nada seria enviado.
+  const { statePath, cleanup } = tmpState();
+  try {
+    const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]);
+    const { client, calls } = stubClient(async () => ({ job_id: "j" }));
+    const runtime = rt(statePath, client, { batch_size: 60 });
+    const p1 = runIngest(runtime, makeBackend(rows), "ses_a", false);
+    const p2 = runIngest(runtime, makeBackend(rows), "ses_a", true);
+    await Promise.all([p1, p2]);
+    assert.equal(calls.length, 1, "o pedido consolidado enviou o turno aberto");
+    assert.equal(loadState(statePath).sessions.ses_a?.last_id, "msg_002");
+  } finally {
+    cleanup();
+  }
+});
+
+test("s7d_timer_survives_failed_flush: dreno que não devolve nada mantém o turno com timer", async () => {
+  // Se o flush de idade sumisse com a entrada do `Map` e o dreno devolvesse `[]`
+  // (sessão já ocupada por outra passada), o turno aberto ficaria sem timer até
+  // um `message.updated` que pode nunca vir. O timer é rearmado com o mesmo
+  // `turnStartedAt`.
+  const { statePath, cleanup } = tmpState();
+  try {
+    const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]);
+    // Trava ocupada por fora: qualquer `runIngest` nesta sessão devolve `[]`.
+    const lock = new Set<string>(["ses_a"]);
+    const { hooks } = ageHook({ statePath, rows, turn_max_age_ms: 60_000, lock });
+    // Não há como o evento armar o timer com a trava ocupada; então semeamos o
+    // timer pelo caminho normal (trava livre) e depois ocupamos a trava.
+    lock.delete("ses_a");
+    await hooks.event({
+      event: { type: "message.updated", properties: { info: { sessionID: "ses_a" } } },
+    });
+    await waitFor(() => timersOf(hooks).has("ses_a"), 5000);
+    const started = (timersOf(hooks).get("ses_a") as { turnStartedAt: number }).turnStartedAt;
+    // Agora a sessão está ocupada: o flush devolve `[]`.
+    lock.add("ses_a");
+    hooks.__fireAge("ses_a", makeBackend(rows));
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(timersOf(hooks).size, 1, "o turno continua com timer");
+    assert.equal(
+      (timersOf(hooks).get("ses_a") as { turnStartedAt: number }).turnStartedAt,
+      started,
+      "o início do turno é preservado no rearme",
+    );
+    hooks.dispose();
+  } finally {
+    cleanup();
+  }
+});
+
+test("s7d_closed_by_age_override_is_read: `closedByAge=false` não fecha turno jovem", async () => {
+  // Prova de que o override é LIDO (não só escrito): `drainAll=true` com
+  // `closedByAge=false` mantém o turno aberto.
+  const { statePath, cleanup } = tmpState();
+  try {
+    const backend = makeBackend(
+      genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]).rows,
+    );
+    const { client, calls } = stubClient(async () => ({ job_id: "j" }));
+    const outcome = await ingestOnce(rt(statePath, client), backend, "ses_a", true, false);
+    assert.equal(outcome.sent, false, "turno aberto continua aberto");
+    assert.equal(outcome.closed, false);
+    assert.equal(calls.length, 0);
+
+    // E o override `true` (o caso do `idle`/timer) fecha e envia.
+    const idle = stubClient(async () => ({ job_id: "j" }));
+    const flushed = await ingestOnce(rt(statePath, idle.client), backend, "ses_a", true, true);
+    assert.equal(flushed.sent, true);
+    assert.equal(idle.calls.length, 1);
+  } finally {
+    cleanup();
+  }
+});
+
 test("hook_disabled: desligado ⇒ nenhum evento dispara a rotina", async () => {
   const { statePath, cleanup } = tmpState();
   try {
@@ -1683,12 +2013,26 @@ test("adv_loadstate_wrong_shape_logged: JSON válido de shape errado registra o 
   }
 });
 
-test("adv_config_batch_size_positive: batch_size<=0 cai no default (não vira LIMIT 0/neg)", () => {
-  // Comportamento do resolvedor: validar via a função pura é o alvo; a config
-  // real é coberta por config.test.ts. Aqui garantimos que `shouldSend` nunca
-  // dispara com batch<=0 e que `readBatch` com limit<=0 não varre a tabela.
-  assert.equal(shouldSend(5, 0), false);
-  assert.equal(shouldSend(5, -1), false);
+test("adv_config_batch_size_positive: batch_size<=0 não vira teto (default 60)", async () => {
+  // A rotina não confia no valor bruto (um runtime construído à mão pode não ter
+  // passado pela config): teto inválido cai em 60 e a fatia não varre tudo.
+  const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 70 }] }]);
+  for (const bad of [0, -1, Number.NaN]) {
+    // Estado novo por caso: o anterior já consumiu o cursor.
+    const { statePath, cleanup } = tmpState();
+    try {
+      const { client, calls } = stubClient(async () => ({ job_id: "j" }));
+      await runIngest(
+        rt(statePath, client, { batch_size: bad }),
+        makeBackend(rows),
+        "ses_a",
+        true,
+      );
+      assert.equal(calls.length, 2, `batch_size=${bad} ⇒ default 60 (60 + 11)`);
+    } finally {
+      cleanup();
+    }
+  }
 });
 
 test("adv_invalid_id_ts_window_logs_and_stops: janela inteira sem id/ts válidos não gira", async () => {
@@ -2025,12 +2369,19 @@ test("s4_l3_corrupt_state_degrades_and_replays: corromper o estado ⇒ degrada e
   }
 });
 
-test("s2_rows_threshold_semantics: limiar conta LINHAS (sanção ADR-007 §4.4), pinado", () => {
-  // 20 linhas com só 1 texto ainda dispara (o lote sai com 1 mensagem) — este é
-  // o comportamento do antecessor e do ADR-007; o teste o pinça para que uma
-  // mudança futura de semântica seja intencional, não acidental.
-  assert.equal(shouldSend(20, 20), true);
-  assert.equal(shouldSend(19, 20), false);
+test("s7d_content_cap_not_rows: o teto conta CONTEÚDO, não linhas (E4-S7)", () => {
+  // 300 linhas com 61 de conteúdo e teto 60 ⇒ 2 fatias (60 + 1). O regime
+  // antigo (limiar de 20 LINHAS) teria enviado tudo numa passada só.
+  const { rows } = genTurns([
+    {
+      opener: { text: "pedido" },
+      assistants: [{ count: 60 }],
+      nonContent: [{ count: 239 }],
+    },
+  ]);
+  const slices = readAllSlices(makeBackend(rows));
+  assert.equal(slices.length, 2);
+  assert.deepEqual(slices.map((s) => s.messages.length), [60, 1]);
 });
 
 // ---------------------------------------------------------------------------

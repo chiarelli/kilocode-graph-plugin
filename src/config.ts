@@ -155,6 +155,10 @@ export const DEFAULTS = {
     // gatilho (91,0% dos turnos têm <20 mensagens de conteúdo e ficariam
     // presos). 60 é o valor medido na §10.3 da RFC-005.
     batch_size: 60,
+    // Idade que fecha um turno aberto (E4-S7d). 30 min: o p90 do silêncio de
+    // fim de turno é 16,6 min, então o corte prematuro atinge só 4,4% dos
+    // turnos não-finais. É a rede que substitui o limiar removido.
+    turn_max_age_ms: 1_800_000,
     // Teto de hashes por workspace (L-2): FIFO ao ultrapassar (aplicado S4).
     max_hashes: 5000,
     // Timeout do `/v1/ingest` (responde 202 imediato; folga p/ fila).
@@ -505,6 +509,40 @@ function resolveMaxConcurrency(
   const n = typeof raw === "number" ? raw : Number(raw);
   if (!Number.isInteger(n) || n <= 0) return undefined;
   return Math.min(8, Math.max(1, n));
+}
+
+/**
+ * Clamp de `ingest.turn_max_age_ms` (E4-S7d): acima de **7 dias**
+ * (604.800.000 ms) o `setTimeout` do Node estoura o limite de 32 bits e
+ * dispara **imediatamente** — o oposto do pedido. O clamp é **logado** (uma vez
+ * por processo, para não poluir um boot com config fixa).
+ */
+export const MAX_TURN_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+export const DEFAULT_TURN_MAX_AGE_MS = 1_800_000;
+let clampLogged = false;
+
+/**
+ * Resolvedor **único** de `ingest.turn_max_age_ms` (E4-S7d), usado pelo config
+ * e pelo hook. Inválido/ausente/`<= 0` ⇒ default (nunca "desliga"); acima de 7
+ * dias ⇒ clamp (o `setTimeout` do Node usa 32 bits e dispararia já).
+ */
+export function resolveTurnMaxAgeMs(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return DEFAULT_TURN_MAX_AGE_MS;
+  }
+  return clampTurnMaxAge(Math.floor(value));
+}
+
+function clampTurnMaxAge(value: number): number {
+  if (value <= MAX_TURN_AGE_MS) return value;
+  if (!clampLogged) {
+    clampLogged = true;
+    log(
+      `config: ingest.turn_max_age_ms=${value} acima de 7 dias; ` +
+        `clamp para ${MAX_TURN_AGE_MS} (setTimeout estouraria e dispararia já)`,
+    );
+  }
+  return MAX_TURN_AGE_MS;
 }
 
 /** Inteiro positivo (`max_full_files`, `sync_batch_size`); inválido ⇒ `undefined`. */
@@ -901,6 +939,16 @@ export function loadConfig(
         ),
         DEFAULTS.ingest.batch_size,
       ),
+      turn_max_age_ms: clampTurnMaxAge(
+        resolvePositiveInt(
+          resolve(
+            "ingest.turn_max_age_ms",
+            "KILOCODE_GRAPH_INGEST_TURN_MAX_AGE_MS",
+            String(DEFAULTS.ingest.turn_max_age_ms),
+          ),
+          DEFAULTS.ingest.turn_max_age_ms,
+        ),
+      ),
       max_hashes: resolveInt(
         resolve(
           "ingest.max_hashes",
@@ -994,6 +1042,7 @@ export function configStateFrom(config: Config): PluginOptions {
     ingest: {
       enabled: config.ingest.enabled,
       batch_size: config.ingest.batch_size,
+      turn_max_age_ms: config.ingest.turn_max_age_ms,
       max_hashes: config.ingest.max_hashes,
       timeout_ms: config.ingest.timeout_ms,
     },

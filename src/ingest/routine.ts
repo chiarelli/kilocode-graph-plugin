@@ -1,10 +1,11 @@
 /**
  * `ingest/routine.ts` — a **única** rotina de ingestão (E4-S1).
  *
- * Os dois gatilhos (`message.updated` e, na S3, `session.idle`) acordam esta
- * rotina; o evento **nunca** ingere nem carrega conteúdo (ADR-007) — a rotina lê
- * o banco pelo cursor e decide. Na S1 o caminho é: limiar atingido ⇒ envia **um**
- * lote; abaixo do limiar, não envia (o resto é do `session.idle`, E4-S3).
+ * Os gatilhos (`message.updated`, `session.idle`, o timer de idade da E4-S7d)
+ * acordam esta rotina; o evento **nunca** ingere nem carrega conteúdo (ADR-007)
+ * — a rotina lê o banco pelo cursor e decide. A unidade de envio é o **turno**
+ * (E4-S7): `message.updated` envia turnos fechados e para no aberto;
+ * `session.idle`/CLI/timer fecham o turno aberto (`closedByAge`).
  *
  * Garantias:
  *   - **nunca lança** pela interface `runIngest` (degrada e loga);
@@ -56,6 +57,11 @@ export interface IngestConfig {
    * é limiar de gatilho nem contagem de linhas lidas.
    */
   batch_size: number;
+  /**
+   * Idade que fecha um turno aberto (E4-S7d; default 1.800.000 = 30 min).
+   * Opcional na rotina: quem chama sem idade usa o default; o hook sempre passa.
+   */
+  turn_max_age_ms?: number;
   /** Teto de hashes por workspace (L-2; aplicado na E4-S4). */
   max_hashes: number;
 }
@@ -97,7 +103,10 @@ const wsMutex = new Map<string, Promise<void>>();
  * Chave `${statePath}\0${sessionId}`: o mesmo `sessionId` em workspaces
  * distintos é outro pedido (o arquivo de estado é do workspace).
  */
-const pendingDrain = new Map<string, { closedByAge: boolean }>();
+interface PendingDrain {
+  closedByAge: boolean;
+}
+const pendingDrain = new Map<string, PendingDrain>();
 
 async function withWorkspaceLock<T>(path: string, fn: () => Promise<T>): Promise<T> {
   const prev = wsMutex.get(path) ?? Promise.resolve();
@@ -236,15 +245,23 @@ function migrateStrategy(rt: IngestRuntime, state: IngestState, backend: SqliteB
  * quando o envio falha (o próximo gatilho relê o mesmo lote).
  *
  * `drainAll` (E4-S3) é a **única** diferença entre os dois gatilhos: quando
- * `true` (`session.idle`), o turno aberto é fechado (`closedByAge`) — o **resto** (< `batch_size`) é
- * enviado, para nada ficar preso. Quando `false` (`message.updated`), só envia
- * com o lote cheio (abaixo do limiar, não envia).
+ * `true` (`session.idle`/CLI/timer de idade), o turno **aberto** também é
+ * fechado (`closedByAge`) e enviado; quando `false` (`message.updated`), só
+ * turno **fechado** (fronteira, teto de mensagens ou de bytes) sai. Não há
+ * limiar por linhas desde a E4-S7d.
  */
 export async function ingestOnce(
   rt: IngestRuntime,
   backend: SqliteBackend,
   sessionId: string,
   drainAll = false,
+  /**
+   * Override do `closedByAge` para um dreno **consolidado** (E4-S7d). Ausente ⇒
+   * igual a `drainAll`, que é a matriz dos quatro gatilhos. Existe porque um
+   * pedido pendente carrega o próprio flag, e o consumidor não pode descartá-lo
+   * (um pedido de idade viraria dreno comum e o turno jovem sairia cedo).
+   */
+  closedByAge?: boolean,
 ): Promise<IngestOutcome> {
   if (!rt.cfg.enabled) return { sent: false, rows: 0 };
 
@@ -290,9 +307,12 @@ export async function ingestOnce(
     {
       maxMessages,
       maxBytes: MAX_SLICE_BYTES,
-      // O dreno (`session.idle`/CLI) fecha o turno aberto; `message.updated`
-      // não — ele espera a fronteira (S7d fixa a matriz completa).
-      closedByAge: drainAll,
+      // Matriz `drainAll` × `closedByAge` (E4-S7d): `message.updated` só envia
+      // turno fechado; `session.idle`/CLI **afirmam** que o turno acabou; o
+      // timer de idade (também `drainAll=true`) só chega aqui quando o relógio
+      // já venceu. Quem decide a idade é o hook, não a rotina — por isso a
+      // rotina não olha o relógio.
+      closedByAge: closedByAge ?? drainAll,
     },
     // Linha "veneno" (`data` não-JSON): avança o cursor (é irrecuperável), mas
     // deixa rastro — nunca silenciosa (revisão adversarial da E4-S1).
@@ -457,7 +477,9 @@ export async function runIngest(
   const drainKey = `${rt.statePath}\0${sessionId}`;
   if (rt.lock.has(sessionId)) {
     if (drainAll) {
-      pendingDrain.set(drainKey, { closedByAge: true });
+      // O flag vai junto do pedido: quem consome decide a semântica com ele.
+      const request: PendingDrain = { closedByAge: true };
+      pendingDrain.set(drainKey, request);
       debug(`ingest: dreno pendente registrado session=${sessionId}`);
     } else {
       debug(`ingest: execução concorrente ignorada session=${sessionId}`);
@@ -469,11 +491,13 @@ export async function runIngest(
   try {
     let guard = 0;
     let drain = drainAll;
+    /** Flag do pedido consolidado; `undefined` ⇒ derivar de `drain`. */
+    let closedByAgeFlag: boolean | undefined;
     while (true) {
       // O mutex por workspace serializa a transação ler-modificar-gravar do
       // arquivo de estado (duas sessões não podem se sobrescrever).
       const outcome = await withWorkspaceLock(rt.statePath, () =>
-        ingestOnce(rt, backend, sessionId, drain),
+        ingestOnce(rt, backend, sessionId, drain, drain ? closedByAgeFlag : undefined),
       );
       outcomes.push(outcome);
       // Dreno pedido por um `session.idle`/timer durante esta passada: é
@@ -481,8 +505,12 @@ export async function runIngest(
       // dreno (`closedByAge`), antes de qualquer condição de parada. Quando a
       // passada corrente já é dreno, o pedido está satisfeito (a entrada é
       // removida para o `Map` não crescer).
-      const pending = pendingDrain.delete(drainKey);
+      // `Map.delete` devolve `boolean` — o pedido tem de ser LIDO antes de
+      // removido, senão o flag se perde (era o bug: escrevia e nunca lia).
+      const pending = pendingDrain.get(drainKey);
+      pendingDrain.delete(drainKey);
       if (pending && !drain) {
+        closedByAgeFlag = pending.closedByAge;
         drain = true;
         continue;
       }
