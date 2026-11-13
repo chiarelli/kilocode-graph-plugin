@@ -216,8 +216,8 @@ readBatch(backend, sessionId, cursor, limit, onPoison?): ReadBatch
 //   lança `IngestReadError` em falha transitória (não avança o cursor).
 
 // batch.ts — puro.
-buildBatch(messages): { body, hash, referenceTime }  // reference_time = msg + atual
-batchHash(messages): string                          // djb2 role\0content
+buildBatch(messages, sessionId): { body, hash, referenceTime } // reference_time = msg + atual
+batchHash(messages, sessionId): string   // djb2 session\0firstId\0lastId\0role\0content
 shouldSend(rows, batchSize): boolean                 // limiar por LINHAS
 
 // state.ts — .kilo/graph-ingest.json (write+rename atômico).

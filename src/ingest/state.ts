@@ -38,8 +38,20 @@ export interface SentBatchAudit {
   confirmed: false;
 }
 
+/** Estratégia de lote do estado (E4-S7b). */
+export type IngestStrategy = "lines20-v1" | "turn-v1";
+
+/** Estratégia default de um estado **novo** (já nasce no regime de turno). */
+export const DEFAULT_STRATEGY: IngestStrategy = "turn-v1";
+
 /** Estado persistido da ingestão por workspace. */
 export interface IngestState {
+  /**
+   * Estratégia de agrupamento. Ausente = `"lines20-v1"` (estado legado, pré
+   * E4-S7). É o **único** predicado de migração: a config não decide (um
+   * `batch_size = 20` explícito é indistinguível de um teto 20 novo).
+   */
+  strategy?: IngestStrategy;
   /** Cursor por sessão (`last_ts`/`last_id` do último rolê enviado). */
   sessions: Record<string, SessionCursor>;
   /** Hashes dos lotes já enviados (ordem FIFO — mais novo no fim). */
@@ -48,9 +60,29 @@ export interface IngestState {
   sentBatches?: SentBatchAudit[];
 }
 
-/** Estado vazio (workspace sem estado — cursor no início, sem hashes). */
+/**
+ * Estado vazio (workspace sem estado — cursor no início, sem hashes). Nasce
+ * **já** em `turn-v1`: sem isso, todo workspace novo migraria na primeira
+ * passada e gravaria `strategy` sem necessidade.
+ */
 export function emptyState(): IngestState {
-  return { sessions: {}, sentBatchHashes: [], sentBatches: [] };
+  return { strategy: DEFAULT_STRATEGY, sessions: {}, sentBatchHashes: [], sentBatches: [] };
+}
+
+/**
+ * Normaliza `strategy` lida do disco: ausente ⇒ `lines20-v1` (estado legado,
+ * sem log); valor **inválido** ⇒ `lines20-v1` **com log de shape** — nunca pelo
+ * canal `onReset`, porque o estado é válido, só está na estratégia anterior
+ * (spec S7b).
+ */
+function normalizeStrategy(
+  value: unknown,
+  onShape?: (reason: string) => void,
+): IngestStrategy {
+  if (value === "turn-v1" || value === "lines20-v1") return value;
+  if (value === undefined) return "lines20-v1";
+  onShape?.(`strategy inválida (${JSON.stringify(value)}); assumindo lines20-v1`);
+  return "lines20-v1";
 }
 
 function isValidCursor(v: unknown): v is SessionCursor {
@@ -73,6 +105,7 @@ export function loadState(
   path: string,
   readFile: (p: string) => string = (p) => readFileSync(p, "utf-8") as string,
   onReset?: (reason: string) => void,
+  onShape?: (reason: string) => void,
 ): IngestState {
   if (!path) return emptyState();
   let raw: string;
@@ -119,7 +152,15 @@ export function loadState(
             typeof a === "object" && a !== null && typeof (a as SentBatchAudit).hash === "string",
         )
       : [];
-    return { sessions, sentBatchHashes: hashes, sentBatches: audit };
+    // `strategy` é preservada (antes o `return` a descartava e a migração
+    // rodava a cada passada). Ausente/inválida ⇒ `lines20-v1`, sem reset: o
+    // estado antigo é válido, só está na estratégia anterior.
+    return {
+      strategy: normalizeStrategy(parsed.strategy, onShape),
+      sessions,
+      sentBatchHashes: hashes,
+      sentBatches: audit,
+    };
   }
 }
 

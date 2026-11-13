@@ -1,9 +1,9 @@
 /**
  * `ingest/batch.ts` — montagem do lote que vai para `/v1/ingest` (E4-S1).
  *
- * Um lote é `{ role, content }[]` lido do banco. Daqui saem:
+ * Um lote é `{ id, role, content, time_created }[]` lido do banco. Daqui saem:
  *   - `renderBody` — o texto do episódio (o memtier ingere **uma** string);
- *   - `batchHash` — djb2 sobre `role\0content` (prova de idempotência, ADR-008);
+ *   - `batchHash` — djb2 sobre `session\0ids\0role\0content` (idempotência, ADR-008);
  *   - `latestReferenceTime` — a data da mensagem **mais atual** do lote
  *     (decisão do dono; a fila atrasa e a data do envio quebraria a supersessão).
  *
@@ -12,7 +12,7 @@
 
 import type { IngestMessage } from "./db.ts";
 
-/** Separador interno do hash (o mesmo do antecessor: `role\0content`). */
+/** Separador interno do hash (`\0`, o mesmo do antecessor). */
 export const HASH_SEP = "\u0000";
 
 /** Lote pronto para envio. */
@@ -24,12 +24,24 @@ export interface Batch {
 }
 
 /**
- * Hash determinístico do lote (djb2 sobre `role\0content`, `openviking-memory.js:1195`).
- * Devolve a representação decimal do inteiro **sem sinal** (uint32) — estável
- * entre execuções e independente do backend SQLite.
+ * Hash determinístico do lote (djb2, `openviking-memory.js:1195`). Devolve a
+ * representação decimal do inteiro **sem sinal** (uint32) — estável entre
+ * execuções e independente do backend SQLite.
+ *
+ * A entrada é `sessionId\0firstId\0lastId\0role\0content…` (E4-S7b). Só
+ * `role\0content` colidia: conversas curtas repetidas ("Responda APENAS:
+ * OK") são **cross-session** em 16 de 19 grupos medidos, e o modo de falha era
+ * perda silenciosa (o lote seria pulado por `hasSentBatch`). O `sessionId` é
+ * parâmetro explícito e não campo de `IngestMessage`: duplicá-lo em cada item
+ * cresceria o lote 60× e obrigaria a mudar toda fixture.
  */
-export function batchHash(messages: IngestMessage[]): string {
-  const combined = messages.map((m) => `${m.role}${HASH_SEP}${m.content}`).join(HASH_SEP);
+export function batchHash(messages: IngestMessage[], sessionId: string): string {
+  const first = messages[0];
+  const last = messages[messages.length - 1];
+  const head = `${sessionId}${HASH_SEP}${first?.id ?? ""}${HASH_SEP}${last?.id ?? ""}`;
+  const combined = `${head}${HASH_SEP}${messages
+    .map((m) => `${m.role}${HASH_SEP}${m.content}`)
+    .join(HASH_SEP)}`;
   let hash = 5381;
   for (let i = 0; i < combined.length; i++) {
     hash = ((hash << 5) + hash + combined.charCodeAt(i)) | 0;
@@ -62,10 +74,10 @@ export function latestReferenceTime(messages: IngestMessage[]): string {
 }
 
 /** Monta o lote a partir das mensagens já lidas. */
-export function buildBatch(messages: IngestMessage[]): Batch {
+export function buildBatch(messages: IngestMessage[], sessionId: string): Batch {
   return {
     body: renderBody(messages),
-    hash: batchHash(messages),
+    hash: batchHash(messages, sessionId),
     referenceTime: latestReferenceTime(messages),
   };
 }

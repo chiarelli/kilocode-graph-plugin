@@ -5,7 +5,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -26,6 +26,7 @@ import {
 } from "../src/ingest/batch.ts";
 import {
   createBackendProvider,
+  cursorBefore,
   DEFAULT_DB_PATH,
   defaultDbPath,
   fakeBackend,
@@ -77,13 +78,16 @@ function makeBackend(msgs: FakeMsg[]): SqliteBackend {
   return fakeBackend((sql: string, params: unknown[]): DbRow[] => {
     if (sql.includes("FROM message")) {
       const [sid, ts, ts2, id, limit] = params as [string, number, number, string, number];
-      // Lookup reverso do abridor (findTurnOpener/migração): `<=` cursor DESC.
+      // Consultas reversas: `findTurnOpener` usa `id <= ?` (inclusivo no
+      // cursor); `cursorBefore` usa `id < ?` e `LIMIT 1` (a linha ANTERIOR).
       if (sql.includes("time_created < ?")) {
+        const inclusive = sql.includes("id <= ?");
         return msgs
           .filter(
             (m) =>
               m.session_id === sid &&
-              (m.time_created < ts || (m.time_created === ts2 && m.id <= id)),
+              (m.time_created < ts ||
+                (m.time_created === ts2 && (inclusive ? m.id <= id : m.id < id))),
           )
           .sort((a, b) => b.time_created - a.time_created || (a.id < b.id ? 1 : -1))
           .slice(0, limit)
@@ -258,17 +262,48 @@ function msg(id: string, role: "user" | "assistant", content: string, ts = 1): I
   return { id, role, content, time_created: ts };
 }
 
-test("batch_hash_deterministic: mesmo lote ⇒ mesmo hash; conteúdo/role muda ⇒ muda", () => {
+test("s7b_hash_deterministic: mesmo lote/sessão ⇒ mesmo hash; conteúdo/role/id muda ⇒ muda", () => {
   const a = [msg("1", "user", "oi"), msg("2", "assistant", "olá")];
   const b = [msg("1", "user", "oi"), msg("2", "assistant", "olá")];
-  assert.equal(batchHash(a), batchHash(b));
-  assert.notEqual(batchHash(a), batchHash([msg("1", "user", "oi")]));
+  assert.equal(batchHash(a, "ses_a"), batchHash(b, "ses_a"));
+  assert.notEqual(batchHash(a, "ses_a"), batchHash([msg("1", "user", "oi")], "ses_a"));
   assert.notEqual(
-    batchHash([msg("1", "user", "x")]),
-    batchHash([msg("1", "assistant", "x")]),
+    batchHash([msg("1", "user", "x")], "ses_a"),
+    batchHash([msg("1", "assistant", "x")], "ses_a"),
   );
   // Estável entre chamadas (sem aleatoriedade).
-  assert.equal(batchHash(a), batchHash(a));
+  assert.equal(batchHash(a, "ses_a"), batchHash(a, "ses_a"));
+});
+
+test("s7b_hash_ids_matter: mesmo conteúdo em ids diferentes ⇒ hashes diferentes", () => {
+  const one = [msg("1", "user", "OK"), msg("2", "assistant", "OK")];
+  const two = [msg("11", "user", "OK"), msg("12", "assistant", "OK")];
+  assert.notEqual(batchHash(one, "ses_a"), batchHash(two, "ses_a"));
+});
+
+test("s7b_hash_no_collision_across_sessions: mesmo conteúdo em sessões distintas não colide", () => {
+  const lote = [msg("1", "user", "Responda APENAS: OK")];
+  assert.notEqual(batchHash(lote, "ses_a"), batchHash(lote, "ses_b"));
+});
+
+test("s7b_hash_same_content_diff_ids: 4 lotes do mesmo texto com ids distintos ⇒ 4 hashes", () => {
+  const hashes = new Set<string>();
+  for (let i = 0; i < 4; i++) {
+    hashes.add(
+      batchHash(
+        [msg(`u${i}`, "user", "diga OK"), msg(`a${i}`, "assistant", "OK")],
+        "ses_a",
+      ),
+    );
+  }
+  assert.equal(hashes.size, 4);
+});
+
+test("s7b_hash_cross_session: o caso real (16 de 19 grupos são cross-session)", () => {
+  // "Pode commitar" em duas sessões, mesmos roles/conteúdo, ids diferentes.
+  const a = [msg("a1", "user", "Pode commitar"), msg("a2", "assistant", "Sim")];
+  const b = [msg("b1", "user", "Pode commitar"), msg("b2", "assistant", "Sim")];
+  assert.notEqual(batchHash(a, "ses_1"), batchHash(b, "ses_2"));
 });
 
 test("batch_render_body: cada mensagem vira `role: content` separado por linha em branco", () => {
@@ -277,11 +312,10 @@ test("batch_render_body: cada mensagem vira `role: content` separado por linha e
 });
 
 test("batch_reference_time: é a mensagem MAIS ATUAL (não a mais antiga)", () => {
-  const batch = buildBatch([
-    msg("1", "user", "a", 1000),
-    msg("2", "assistant", "b", 3000),
-    msg("3", "user", "c", 2000),
-  ]);
+  const batch = buildBatch(
+    [msg("1", "user", "a", 1000), msg("2", "assistant", "b", 3000), msg("3", "user", "c", 2000)],
+    "ses_a",
+  );
   assert.equal(batch.referenceTime, new Date(3000).toISOString());
   assert.equal(latestReferenceTime([msg("1", "user", "a", 500)]), new Date(500).toISOString());
 });
@@ -420,8 +454,13 @@ test("db_read_batch_other_session: só a sessão pedida é lida", () => {
 // state.ts
 // ---------------------------------------------------------------------------
 
-test("state_empty_default: estado vazio", () => {
-  assert.deepEqual(emptyState(), { sessions: {}, sentBatchHashes: [], sentBatches: [] });
+test("state_empty_default: estado vazio já nasce em `turn-v1`", () => {
+  assert.deepEqual(emptyState(), {
+    strategy: "turn-v1",
+    sessions: {},
+    sentBatchHashes: [],
+    sentBatches: [],
+  });
 });
 
 test("state_load_missing_or_corrupt: degrada para vazio, não lança", () => {
@@ -471,6 +510,288 @@ test("state_load_valid: cursor e hashes válidos são lidos; inválidos descarta
   assert.deepEqual(st.sentBatchHashes, ["h1", "h2"]);
   assert.equal(st.sentBatches!.length, 1);
   assert.equal(st.sentBatches![0]!.hash, "h1");
+});
+
+test("s7b_strategy_default_legacy: estado sem `strategy` lê como lines20-v1", () => {
+  const st = loadState("/ok.json", () =>
+    JSON.stringify({ sessions: { ses_a: { last_ts: 10, last_id: "m1" } }, sentBatchHashes: [] }),
+  );
+  assert.equal(st.strategy, "lines20-v1");
+});
+
+test("s7b_state_load_preserves_strategy: `loadState` preserva o campo", () => {
+  const st = loadState("/ok.json", () =>
+    JSON.stringify({ strategy: "turn-v1", sessions: {}, sentBatchHashes: [] }),
+  );
+  assert.equal(st.strategy, "turn-v1");
+});
+
+test("s7b_state_invalid_strategy_falls_back: valor inválido ⇒ lines20-v1, sem reset", () => {
+  const reasons: string[] = [];
+  const st = loadState(
+    "/ok.json",
+    () => JSON.stringify({ strategy: "v9", sessions: {}, sentBatchHashes: [] }),
+    (r) => reasons.push(r),
+  );
+  assert.equal(st.strategy, "lines20-v1");
+  assert.deepEqual(reasons, [], "estado válido na estratégia anterior não é reset");
+});
+
+test("s7b_strategy_migrates_once: migra, preserva sessions/sentBatches e zera hashes", async () => {
+  const { statePath, cleanup } = tmpState();
+  try {
+    // Estado legado: 2 turnos, cursor no fim do 1º (meio do 2º turno).
+    const { rows } = genTurns([
+      { opener: { text: "p1" }, assistants: [{ count: 2 }] },
+      { opener: { text: "p2" }, assistants: [{ count: 2 }] },
+    ]);
+    const legacy = {
+      sessions: {
+        ses_a: { last_ts: 1005, last_id: "msg_005" },
+        ses_outra: { last_ts: 1, last_id: "x" },
+      },
+      sentBatchHashes: ["h1", "h2"],
+      sentBatches: [
+        { hash: "h1", reference_time: "t", accepted_at: "a", confirmed: false as const },
+      ],
+    };
+    saveState(statePath, legacy);
+    const backend = makeBackend(rows);
+    const { client } = stubClient(async () => ({ job_id: "j" }));
+    await runIngest(rt(statePath, client), backend, "ses_a", true);
+    const st = loadState(statePath);
+    assert.equal(st.strategy, "turn-v1");
+    // Os hashes legados (h1/h2) foram limpos na troca; o hash do lote novo da
+    // passada (defesa secundária) entra depois.
+    assert.equal(st.sentBatchHashes.includes("h1"), false, "hashes legados limpos");
+    assert.equal(st.sentBatchHashes.includes("h2"), false, "hashes legados limpos");
+    assert.equal(st.sentBatches![0]!.hash, "h1", "auditoria legada preservada (append-only)");
+    assert.ok(st.sessions.ses_outra, "sessões são preservadas");
+  } finally {
+    cleanup();
+  }
+});
+
+test("s7b_strategy_no_remigrate: já `turn-v1` ⇒ nada muda e não loga", async () => {
+  const { statePath, cleanup } = tmpState();
+  const lines: string[] = [];
+  __setLogSink((l) => lines.push(l));
+  try {
+    const { rows } = genTurns([{ opener: { text: "p1" }, assistants: [{ count: 2 }] }]);
+    saveState(statePath, {
+      strategy: "turn-v1",
+      sessions: { ses_a: { last_ts: 1002, last_id: "msg_002" } },
+      sentBatchHashes: ["keep"],
+      sentBatches: [],
+    });
+    const { client } = stubClient(async () => ({ job_id: "j" }));
+    await runIngest(rt(statePath, client), makeBackend(rows), "ses_a", true);
+    const st = loadState(statePath);
+    assert.deepEqual(st.sentBatchHashes, ["keep"], "não limpa hashes de quem já migrou");
+    assert.deepEqual(st.sessions.ses_a, { last_ts: 1002, last_id: "msg_002" });
+    assert.equal(lines.filter((l) => l.includes("migrada")).length, 0);
+  } finally {
+    __setLogSink(null);
+    cleanup();
+  }
+});
+
+test("s7b_migration_log_is_not_reset: o log fala em migrada, nunca em resetado", async () => {
+  const { statePath, cleanup } = tmpState();
+  const lines: string[] = [];
+  __setLogSink((l) => lines.push(l));
+  try {
+    const { rows } = genTurns([{ opener: { text: "p1" }, assistants: [{ count: 2 }] }]);
+    saveState(statePath, {
+      sessions: { ses_a: { last_ts: 1002, last_id: "msg_002" } },
+      sentBatchHashes: ["h"],
+      sentBatches: [],
+    });
+    const { client } = stubClient(async () => ({ job_id: "j" }));
+    await runIngest(rt(statePath, client), makeBackend(rows), "ses_a", true);
+    const mig = lines.filter((l) => l.includes("estratégia migrada"));
+    assert.equal(mig.length, 1, "migração logada UMA vez");
+    assert.match(mig[0]!, /migrada/);
+    assert.equal(
+      lines.some((l) => l.includes("estado resetado")),
+      false,
+      "migrar não é resetar (o cursor foi preservado/recuado)",
+    );
+  } finally {
+    __setLogSink(null);
+    cleanup();
+  }
+});
+
+test("s7b_migration_rewinds_to_opener: o cursor recua ao abridor do turno", async () => {
+  const { statePath, cleanup } = tmpState();
+  try {
+    // Turno: msg_000 (user) + msg_001..msg_004 (assistant). Cursor legado em
+    // msg_003 (MEIO do turno).
+    const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 4 }] }]);
+    saveState(statePath, {
+      sessions: { ses_a: { last_ts: 1003, last_id: "msg_003" } },
+      sentBatchHashes: [],
+      sentBatches: [],
+    });
+    const backend = makeBackend(rows);
+    const { client, calls } = stubClient(async () => ({ job_id: "j" }));
+    await runIngest(rt(statePath, client), backend, "ses_a", true);
+    // A migração recuou para antes do abridor ⇒ o turno remonta INTEIRO.
+    assert.equal(calls.length, 1);
+    assert.match(calls[0]!.body, /^user: pedido/, "o episódio começa no pedido");
+    assert.equal(calls[0]!.body.split("\n\n").length, 5, "turno inteiro: user + 4");
+  } finally {
+    cleanup();
+  }
+});
+
+test("s7b_migration_no_opener_keeps_cursor: sessão sem `user` anterior mantém o cursor", async () => {
+  const { statePath, cleanup } = tmpState();
+  try {
+    const rows: FakeMsg[] = [
+      { id: "msg_000", session_id: "ses_a", time_created: 1000, role: "assistant", texts: ["a1"] },
+      { id: "msg_001", session_id: "ses_a", time_created: 1001, role: "assistant", texts: ["a2"] },
+      { id: "msg_002", session_id: "ses_a", time_created: 1002, role: "assistant", texts: ["a3"] },
+    ];
+    saveState(statePath, {
+      sessions: { ses_a: { last_ts: 1000, last_id: "msg_000" } },
+      sentBatchHashes: [],
+      sentBatches: [],
+    });
+    const { client, calls } = stubClient(async () => ({ job_id: "j" }));
+    await runIngest(rt(statePath, client), makeBackend(rows), "ses_a", true);
+    // Sem abridor, o cursor fica onde estava: só as linhas após msg_000 saem.
+    const st = loadState(statePath);
+    assert.equal(st.strategy, "turn-v1");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.body.split("\n\n").length, 2, "msg_001 e msg_002");
+  } finally {
+    cleanup();
+  }
+});
+
+test("s7b_migration_atomic_on_deferral: falha em 1 sessão não recua as outras", async () => {
+  const { statePath, cleanup } = tmpState();
+  try {
+    const { rows } = genTurns([{ opener: { text: "p1" }, assistants: [{ count: 2 }] }]);
+    const base = makeBackend(rows);
+    // A migração é atômica: `ses_a` (1ª) recuaria, mas a leitura de
+    // `ses_poison` (2ª) falha transitória ⇒ NENHUMA sessão recua e a
+    // estratégia fica em `lines20-v1`. O gatilho é o nº de queries reversas:
+    // 2 por sessão migrável (`findTurnOpener` + `cursorBefore`), a 3ª falha.
+    let reverseQueries = 0;
+    const flaky: SqliteBackend = {
+      query: (sql, params) => {
+        if (sql.includes("time_created < ?")) {
+          reverseQueries += 1;
+          if (reverseQueries === 3) throw new Error("SQLITE_BUSY: database is locked");
+        }
+        return base.query(sql, params);
+      },
+      close: () => {},
+    };
+    saveState(statePath, {
+      sessions: {
+        ses_a: { last_ts: 1002, last_id: "msg_002" },
+        ses_poison: { last_ts: 1002, last_id: "msg_002" },
+      },
+      sentBatchHashes: ["h1"],
+      sentBatches: [],
+    });
+    const { client } = stubClient(async () => ({ job_id: "j" }));
+    await runIngest(rt(statePath, client), flaky, "ses_a", true);
+    const st = loadState(statePath);
+    assert.equal(st.strategy, "lines20-v1", "migração adiada: estratégia intocada");
+    assert.deepEqual(st.sessions.ses_a, { last_ts: 1002, last_id: "msg_002" }, "ses_a NÃO recuou");
+    assert.deepEqual(st.sentBatchHashes, ["h1"], "hashes NÃO foram limpos");
+  } finally {
+    cleanup();
+  }
+});
+
+test("s7b_rewind_to_genesis: abridor é a primeira linha ⇒ cursor {0,\"\"}", async () => {
+  const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 2 }] }]);
+  const backend = makeBackend(rows);
+  const before = cursorBefore(backend, "ses_a", {
+    id: "msg_000",
+    role: "user",
+    content: "pedido",
+    time_created: 1000,
+  });
+  assert.deepEqual(before, { last_ts: 0, last_id: "" });
+  // E a leitura a partir dele remonta o turno inteiro, do pedido.
+  const read = readTurn(backend, "ses_a", before, turnLimits({ closedByAge: true }));
+  assert.equal(read.messages[0]!.content, "pedido");
+  assert.equal(read.messages.length, 3);
+});
+
+test("s7b_cursorBefore_skips_invalid_predecessor: predecessor venenoso não colapsa para zero", () => {
+  // Ordem: m1 (válida) → m2 (id vazio) → abridor m3. `cursorBefore(m3)` deve
+  // devolver m1, não {0,""} (o recuo para a linha mais próxima UTILIZÁVEL).
+  const rows: DbRow[] = [
+    { id: "m1", time_created: 1000, data: JSON.stringify({ role: "assistant" }) },
+    { id: "", time_created: 1001, data: JSON.stringify({ role: "assistant" }) },
+    { id: "m3", time_created: 1002, data: JSON.stringify({ role: "user" }) },
+  ];
+  const backend = fakeBackend((sql: string): DbRow[] => {
+    if (!sql.includes("FROM message")) return [];
+    return rows;
+  });
+  const before = cursorBefore(backend, "ses_a", {
+    id: "m3",
+    role: "user",
+    content: "p",
+    time_created: 1002,
+  });
+  assert.deepEqual(before, { last_ts: 1000, last_id: "m1" });
+});
+
+test("s7b_shape_log_on_invalid_strategy: valor inválido loga shape, nunca reset", async () => {
+  const { statePath, cleanup } = tmpState();
+  const lines: string[] = [];
+  __setLogSink((l) => lines.push(l));
+  try {
+    mkdirSync(join(statePath, ".."), { recursive: true });
+    writeFileSync(
+      statePath,
+      JSON.stringify({ strategy: "v9", sessions: {}, sentBatchHashes: [] }),
+      "utf-8",
+    );
+    const { rows } = genTurns([{ opener: { text: "p" }, assistants: [{ count: 1 }] }]);
+    const { client } = stubClient(async () => ({ job_id: "j" }));
+    await runIngest(rt(statePath, client), makeBackend(rows), "ses_a", true);
+    assert.ok(
+      lines.some((l) => l.includes("shape inesperado") && l.includes("v9")),
+      "o shape inválido é registrado",
+    );
+    assert.equal(lines.some((l) => l.includes("estado resetado")), false, "não é reset");
+  } finally {
+    __setLogSink(null);
+    cleanup();
+  }
+});
+
+test("s7b_migration_idempotent: rodar de novo sobre turn-v1 não muda nada", async () => {
+  const { statePath, cleanup } = tmpState();
+  try {
+    const { rows } = genTurns([{ opener: { text: "p" }, assistants: [{ count: 1 }] }]);
+    saveState(statePath, {
+      sessions: { ses_a: { last_ts: 1000, last_id: "msg_000" } },
+      sentBatchHashes: [],
+      sentBatches: [],
+    });
+    const backend = makeBackend(rows);
+    const c1 = stubClient(async () => ({ job_id: "j1" }));
+    await runIngest(rt(statePath, c1.client), backend, "ses_a", true);
+    const first = loadState(statePath);
+    const c2 = stubClient(async () => ({ job_id: "j2" }));
+    await runIngest(rt(statePath, c2.client), backend, "ses_a", true);
+    assert.deepEqual(loadState(statePath).strategy, "turn-v1");
+    assert.deepEqual(loadState(statePath).sessions, first.sessions);
+  } finally {
+    cleanup();
+  }
 });
 
 test("state_atomic_write: grava em tmp e renomeia; cria o diretório", () => {
@@ -562,8 +883,13 @@ test("ingest_once_dedup: lote já enviado (hash no estado) ⇒ não reenvia, mas
         content: m.texts![0] ?? `texto ${i}`,
         time_created: m.time_created,
       })),
+      "ses_a",
     );
-    saveState(statePath, { sessions: {}, sentBatchHashes: [hash] });
+    saveState(statePath, {
+      strategy: "turn-v1",
+      sessions: {},
+      sentBatchHashes: [hash],
+    });
     const { client, calls } = stubClient(async () => ({ job_id: "j" }));
     const outcome = await ingestOnce(rt(statePath, client), backend, "ses_a", true);
     assert.equal(outcome.sent, false);

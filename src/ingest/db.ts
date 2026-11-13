@@ -615,6 +615,55 @@ export function findTurnOpener(
 }
 
 /**
+ * Cursor imediatamente **anterior** à linha `message` dada (ordem
+ * `(time_created, id)`), ou `{0,""}` quando não há linha antes — é o recuo
+ * deliberado da migração (decisão 11).
+ *
+ * Usa a query reversa, não aritmética de `time_created - 1`: ids são texto e
+ * subtrair 1 do ts releria linhas de outro turno quando há empates no mesmo
+ * milissegundo. Linhas anteriores sem `(time_created, id)` válido são **puladas**
+ * (nunca colapsam para `{0,""}`): o recuo para a linha mais próxima utilizável,
+ * como fazem `findTurnOpener` e `makeMessageReader`.
+ */
+export function cursorBefore(
+  backend: SqliteBackend,
+  sessionId: string,
+  message: IngestMessage,
+): SessionCursor {
+  const sql =
+    "SELECT id, time_created, data FROM message " +
+    "WHERE session_id = ? " +
+    "AND (time_created < ? OR (time_created = ? AND id < ?)) " +
+    "ORDER BY time_created DESC, id DESC LIMIT ?";
+  let aTs = message.time_created;
+  let aId = message.id;
+  for (;;) {
+    let rows: DbRow[];
+    try {
+      rows = backend.query(sql, [sessionId, aTs, aTs, aId, TURN_PAGE_SIZE]);
+    } catch (err) {
+      throw new IngestReadError(`leitura de message falhou (${sessionId})`, err);
+    }
+    if (rows.length === 0) return { last_ts: 0, last_id: "" };
+    let advanced = false;
+    for (const row of rows) {
+      const id = typeof row.id === "string" ? row.id : "";
+      const ts = coerceEpoch(row.time_created);
+      if (id && ts !== null) return { last_ts: ts, last_id: id };
+      // Sem chave válida: não pode ser o cursor. Se a linha ainda tiver ts,
+      // usa-o só para continuar a varredura para trás.
+      if (ts !== null && (ts < aTs || (ts === aTs && id < aId))) {
+        aTs = ts;
+        aId = id;
+        advanced = true;
+      }
+    }
+    // Página cheia sem retroceder: parar (nunca girar sobre a mesma página).
+    if (rows.length < TURN_PAGE_SIZE || !advanced) return { last_ts: 0, last_id: "" };
+  }
+}
+
+/**
  * Lê **um turno** (ou a próxima fatia dele) após o cursor (E4-S7a).
  *
  * Unidade de parada: fronteira de turno (próximo `user` **com conteúdo**), teto

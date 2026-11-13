@@ -22,9 +22,13 @@ import {
 import { debug, log, logFatal } from "../logger.ts";
 import { buildBatch } from "./batch.ts";
 import {
+  cursorBefore,
+  findTurnOpener,
   IngestReadError,
   isExhausted,
   readTurn,
+  type IngestMessage,
+  type SessionCursor,
   type SqliteBackend,
 } from "./db.ts";
 import {
@@ -34,6 +38,7 @@ import {
   markBatchSent,
   saveState,
   setCursor,
+  type IngestState,
 } from "./state.ts";
 
 /** Config da ingestão (subconjunto de `ingest.*`). */
@@ -160,6 +165,61 @@ export function logIngestFailure(err: unknown): void {
   logFatal("ingest", err);
 }
 
+/** Estados que já tiveram a migração logada (dedup por `statePath`). */
+const migrationLogged = new Set<string>();
+
+/**
+ * Migra `lines20-v1` → `turn-v1` **uma vez** (E4-S7b, decisão 11).
+ *
+ * Preserva `sessions` e `sentBatches`, **limpa** `sentBatchHashes` (5.000
+ * hashes mortos que nunca mais seriam comparados) e **recua** o cursor de cada
+ * sessão até o abridor do turno corrente. O recuo é obrigatório: o cursor
+ * legado pode estar no meio do turno, e sem ele o 1º episódio sairia só com
+ * `assistant`, sem o pedido.
+ *
+ * **Atomicidade.** Os recuos são acumulados num mapa local e só entram no
+ * estado (com `strategy` e a limpeza de hashes) se **todas** as sessões
+ * migrarem. Uma falha transitória de leitura em qualquer sessão descarta o
+ * mapa inteiro e deixa o estado em `lines20-v1` intocado — sem isso o `state`
+ * parcial seria persistido por um `saveState` posterior da própria passada, e a
+ * próxima migração recuaria de novo a sessão já recuada (um turno por passada).
+ *
+ * Reingestão: o recuo produz um intervalo **maior**; o pedido volta a entrar no
+ * episódio (é o objetivo). A mensagem já aceita dentro do turno pode reaparecer
+ * no episódio novo — custo assumido na spec (a duplicação só acontece quando o
+ * turno foi partido antes da migração; o hash novo não casa com o antigo por
+ * construção).
+ */
+function migrateStrategy(rt: IngestRuntime, state: IngestState, backend: SqliteBackend): void {
+  if (state.strategy === "turn-v1") return;
+  const rewound: Record<string, SessionCursor> = {};
+  for (const sessionId of Object.keys(state.sessions)) {
+    const cursor = state.sessions[sessionId]!;
+    let opener: IngestMessage | null;
+    try {
+      opener = findTurnOpener(backend, sessionId, cursor);
+      if (opener) rewound[sessionId] = cursorBefore(backend, sessionId, opener);
+    } catch (err) {
+      // Leitura falhou no meio: NADA é migrado nesta passada (nem as sessões
+      // já recuadas). A migração roda de novo no próximo gatilho.
+      debug(`ingest: migração adiada session=${sessionId}`);
+      void err;
+      return;
+    }
+  }
+  Object.assign(state.sessions, rewound);
+  state.strategy = "turn-v1";
+  state.sentBatchHashes = [];
+  saveState(rt.statePath, state);
+  const key = rt.statePath;
+  if (migrationLogged.has(key)) return;
+  migrationLogged.add(key);
+  log(
+    `ingest: estratégia migrada lines20-v1 → turn-v1 (cursor recuado ao abridor, hashes limpos)` +
+      ` sessions=${Object.keys(state.sessions).length} recuados=${Object.keys(rewound).length}`,
+  );
+}
+
 /**
  * Uma passada da rotina. **Pode lançar** no erro do client (HTTP/tipado) — a
  * política de degradação e a trava ficam em `runIngest`. Não avança o cursor
@@ -182,12 +242,30 @@ export async function ingestOnce(
   // ao início e o próximo `session.idle` reenvia (custo aceito). Registrado uma
   // vez por estado/motivo (senão todo `message.updated` de um workspace novo
   // repetiria a linha).
-  const state = loadState(rt.statePath, undefined, (reason) => {
-    const key = `${rt.statePath}\0${resetClass(reason)}`;
-    if (resetLogged.has(key)) return;
-    resetLogged.add(key);
-    log(`ingest: estado resetado (${reason}); cursor reinicia session=${sessionId}`);
-  });
+  const state = loadState(
+    rt.statePath,
+    undefined,
+    (reason) => {
+      const key = `${rt.statePath}\0${resetClass(reason)}`;
+      if (resetLogged.has(key)) return;
+      resetLogged.add(key);
+      log(`ingest: estado resetado (${reason}); cursor reinicia session=${sessionId}`);
+    },
+    // Shape inválido NÃO é reset: o estado é válido, só está na estratégia
+    // anterior. Loga separado para o operador não ler "perda".
+    (reason) => {
+      const key = `${rt.statePath}\0shape:${reason}`;
+      if (resetLogged.has(key)) return;
+      resetLogged.add(key);
+      log(`ingest: estado com shape inesperado (${reason}); migração segue`);
+    },
+  );
+  // Migração de estratégia (E4-S7b): roda **após** o `loadState`, com
+  // `saveState` próprio e dedup próprio — nunca pelo `onReset` (que a
+  // classificaria como "estado resetado", e o operador leria perda quando o
+  // cursor foi preservado).
+  migrateStrategy(rt, state, backend);
+
   const prev = state.sessions[sessionId] ?? { last_ts: 0, last_id: "" };
   // Defesa local: `batch_size` inválido não pode virar "sem teto" (um turno de
   // 261 mensagens sairia num episódio só). A config já aplica o default; este
@@ -269,7 +347,7 @@ export async function ingestOnce(
     };
   }
 
-  const batch = buildBatch(messages);
+  const batch = buildBatch(messages, sessionId);
   if (hasSentBatch(state, batch.hash)) {
     if (last) {
       setCursor(state, sessionId, last);
