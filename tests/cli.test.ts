@@ -719,6 +719,52 @@ function ingestDeps(
   };
 }
 
+test("cli_ingest_repassa_turn_max_age: o `--ingest` leva a idade do turno ao runtime", async () => {
+  const ws = tmpDir("graph-ingest-cli-");
+  mkdirSync(join(ws, ".kilo"), { recursive: true });
+  writeFileSync(
+    join(ws, CONFIG_STATE_REL_PATH),
+    JSON.stringify({ ingest: { enabled: true, turn_max_age_ms: 900000 } }),
+  );
+  const scope = { project_id: "proj-ws", directory: ws, worktree: ws };
+  let seenAge = -1;
+  const { deps } = ingestDeps({}, scope);
+  const base = deps.runIngestFn as unknown as (...a: unknown[]) => Promise<unknown>;
+  deps.runIngestFn = (async (rt: { cfg: { turn_max_age_ms: number } }, ...rest: unknown[]) => {
+    seenAge = rt.cfg.turn_max_age_ms;
+    return base(rt, ...rest);
+  }) as never;
+  const code = await runCli(
+    { workspace: ws, mode: "auto", ingest: { ids: ["ses_a"], all: false } },
+    deps,
+  );
+  assert.equal(code, 0);
+  assert.equal(seenAge, 900_000, "o CLI repassa `turn_max_age_ms` (E4-S7d)");
+});
+
+test("cli_ingest_repassa_batch_size: o `--ingest` leva o teto configurado ao runtime", async () => {
+  const ws = tmpDir("graph-ingest-cli-");
+  mkdirSync(join(ws, ".kilo"), { recursive: true });
+  writeFileSync(
+    join(ws, CONFIG_STATE_REL_PATH),
+    JSON.stringify({ ingest: { enabled: true, batch_size: 42 } }),
+  );
+  const scope = { project_id: "proj-ws", directory: ws, worktree: ws };
+  let seenBatch = -1;
+  const { deps } = ingestDeps({}, scope);
+  const base = deps.runIngestFn as unknown as (...a: unknown[]) => Promise<unknown>;
+  deps.runIngestFn = (async (rt: { cfg: { batch_size: number } }, ...rest: unknown[]) => {
+    seenBatch = rt.cfg.batch_size;
+    return base(rt, ...rest);
+  }) as never;
+  const code = await runCli(
+    { workspace: ws, mode: "auto", ingest: { ids: ["ses_a"], all: false } },
+    deps,
+  );
+  assert.equal(code, 0);
+  assert.equal(seenBatch, 42, "o CLI repassa `batch_size` da config (E4-S7c)");
+});
+
 test("cli_ingest_same_workspace: sessão do workspace ⇒ drena (exit 0)", async () => {
   const ws = tmpDir("graph-ingest-cli-");
   mkdirSync(join(ws, ".kilo"), { recursive: true });

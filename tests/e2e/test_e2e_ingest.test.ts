@@ -42,7 +42,8 @@ const TOKEN =
 const WS = process.env.E2E_INGEST_WS ?? process.env.E2E_WS ?? "alfa";
 const PROGRAM = process.env.E2E_INGEST_PROGRAM ?? process.env.E2E_PROGRAM ?? "default";
 
-const BATCH = 20;
+/** Teto de mensagens de CONTEÚDO por episódio (E4-S7c). */
+const BATCH = 60;
 /**
  * Tempo máximo esperando o worker do memtier processar. O worker é **serial** e
  * COMPARTILHADO (`add_episode` ~70–115s/job; medido 2026-10-15): a suíte enfileira
@@ -69,9 +70,14 @@ function runtimeClient(stateDir: string) {
 }
 
 /**
- * Cria um `kilo.db` real (node:sqlite) com `count` mensagens user/assistant.
+ * Cria um `kilo.db` real (node:sqlite) com `count` mensagens de **um turno**
+ * (E4-S7e): a 1ª é o `user` abridor (ou a `markerAt`), o resto é `assistant`.
  * O `marker` entra na mensagem de índice `markerAt` (default 0) — a E4-S3 o põe
  * no **resto** (última) para provar que o resto foi de fato ingerido.
+ *
+ * Antes alternava 1:1, o que criava `count/2` turnos: no regime por turno a
+ * leitura pararia na 1ª fronteira e a fixture testaria um mundo que não existe
+ * (o banco real tem razão 8,6:1).
  */
 async function createKiloDb(
   path: string,
@@ -112,7 +118,7 @@ async function createKiloDb(
   for (let i = 0; i < count; i++) {
     const id = `msg_e2e_${String(i).padStart(3, "0")}`;
     const ts = base + i * 1000;
-    const role = i % 2 === 0 ? "user" : "assistant";
+    const role = i === 0 || i === markerAt ? "user" : "assistant";
     const text =
       i === markerAt
         ? markerText
@@ -219,7 +225,7 @@ test(
 );
 
 test(
-  "e2e: segundo message.updated abaixo do limiar NÃO reenvia (cursor avançou)",
+  "e2e: segundo message.updated com o cursor já avançado NÃO reenvia",
   { skip: !E2E },
   async () => {
     assert.ok(TOKEN, "E2E_INGEST_TOKEN (ou E2E_TOKEN) é obrigatório em E2E=1");
@@ -260,8 +266,8 @@ test(
       const after1 = loadState(statePath);
       assert.equal(after1.sentBatchHashes.length, 1);
 
-      // Segundo gatilho: as 20 mensagens já foram lidas (cursor avançado) e não
-      // há pendentes ⇒ nenhum novo hash.
+      // Segundo gatilho: as mensagens já foram lidas (cursor avançado) e não há
+      // pendentes ⇒ nenhum novo hash.
       await event({
         event: { type: "message.updated", properties: { info: { sessionID: sessionId } } },
       });
@@ -277,16 +283,96 @@ test(
 );
 
 /**
- * E4-S3 — `session.idle` drena o **resto** (o que o `message.updated` não envia).
+ * E4-S3/S7 — `session.idle` fecha um turno **aberto** jovem.
  *
- * Cria 23 mensagens com `batch_size=20`: o `message.updated` enviaria 1 lote de
- * 20 e deixaria 3 presas (o defeito do antecessor — "concluído com resto").
- * O `session.idle` drena tudo: 1 lote de 20 + 1 de 3, e o cursor cobre as 23
- * (`pendentes == 0`). Prova o efeito do outro lado: o marcador do 3-mensagens
- * aparece no grafo.
+ * Um turno de 3 mensagens não fecha por fronteira nem por teto; o
+ * `message.updated` não o envia (decisão 1 da E4-S7: sem limiar, turno aberto
+ * espera). O `session.idle` **afirma** que o turno acabou (`closedByAge`) e o
+ * drena. Prova o efeito do outro lado: o marcador aparece no grafo.
  */
+/**
+ * `true` quando algum episódio contém fatos de AMBAS as consultas — prova de que
+ * os dois trechos foram para o mesmo episódio (o cabeçalho e o corpo). Sem isso,
+ * a asserção de "pedido no topo" só olharia que o turno foi ingerido.
+ */
+async function episodesForBoth(
+  url: string,
+  workspace: string,
+  program: string,
+  token: string,
+  qa: string,
+  qb: string,
+): Promise<boolean> {
+  const client = new MemtierClient({ url, workspace, program, token });
+  const idsFor = async (q: string): Promise<Set<string>> => {
+    const ids = new Set<string>();
+    for (let i = 0; i < 6; i++) {
+      try {
+        const res = await client.recall(q, { limit: 20 });
+        for (const f of res.facts as Array<{ episodes?: string[] }>) {
+          for (const e of f.episodes ?? []) ids.add(e);
+        }
+      } catch {
+        // memtier momentaneamente fora — tenta de novo.
+      }
+      if (ids.size > 0) break;
+      await new Promise((r) => setTimeout(r, 15000));
+    }
+    return ids;
+  };
+  const a = await idsFor(qa);
+  const b = await idsFor(qb);
+  return [...a].some((e) => b.has(e));
+}
+
+/** Cria um `kilo.db` com `turns` turnos; cada turno tem 1 `user` + N assistants. */
+async function createTurnDb(
+  path: string,
+  sessionId: string,
+  turnSizes: number[],
+  prefix: string,
+): Promise<void> {
+  const spec = "node:sqlite";
+  const mod = (await import(spec)) as {
+    DatabaseSync: new (p: string) => {
+      exec: (sql: string) => void;
+      prepare: (s: string) => { run: (...a: unknown[]) => void };
+      close: () => void;
+    };
+  };
+  const db = new mod.DatabaseSync(path);
+  db.exec(
+    "CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);",
+  );
+  db.exec(
+    "CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);",
+  );
+  const insMsg = db.prepare(
+    "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?,?,?,?,?)",
+  );
+  const insPart = db.prepare(
+    "INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?,?,?,?,?,?)",
+  );
+  const base = Date.now() - turnSizes.reduce((a, b) => a + b, 0) * 1000;
+  let n = 0;
+  let ts = base;
+  for (let t = 0; t < turnSizes.length; t++) {
+    for (let i = 0; i < turnSizes[t]!; i++, n++, ts += 1000) {
+      const id = `msg_e2e_${String(n).padStart(3, "0")}`;
+      const role = i === 0 ? "user" : "assistant";
+      const text =
+        i === 0
+          ? `${prefix} pedido do turno ${t}: codigo ${prefix}_T${t}, decidido por Ana.`
+          : `${prefix}_T${t} resposta ${i} sobre o projeto e seus servicos.`;
+      insMsg.run(id, sessionId, ts, ts, JSON.stringify({ role, mode: "code" }));
+      insPart.run(`prt_${n}`, id, sessionId, ts, ts, JSON.stringify({ type: "text", text }));
+    }
+  }
+  db.close();
+}
+
 test(
-  "e2e: session.idle drena o resto (23 msgs, batch 20 ⇒ 20 + 3; pendentes=0)",
+  "e2e: session.idle fecha e envia o turno aberto",
   { skip: !E2E },
   async () => {
     assert.ok(TOKEN, "E2E_INGEST_TOKEN (ou E2E_TOKEN) é obrigatório em E2E=1");
@@ -303,16 +389,15 @@ test(
     );
     const sessionId = `ses_e2e_${Date.now().toString(36)}`;
     const marker = `VEGA_${Date.now().toString(36)}`;
-    // 23 mensagens; o marcador vai na ÚLTIMA (índice 22, dentro do resto de 3)
-    // para provar que o resto — e não só o lote cheio — foi ingerido.
+    // UM turno de 3 mensagens (nada fecha por teto nem por fronteira).
     process.env.KILO_DB = dbPath;
-    await createKiloDb(dbPath, sessionId, marker, 23, 22);
+    await createTurnDb(dbPath, sessionId, [3], marker);
 
     const hooks = await pluginModule.server(
       { project: { worktree: dir }, client: runtimeClient(kiloDir) },
       {
         daemon: { url: MEMTIER_URL, token_file: tokenFile, program: PROGRAM, workspace: WS, health_timeout_ms: 3000 },
-        ingest: { enabled: true, batch_size: 20 },
+        ingest: { enabled: true, batch_size: BATCH },
         debug: true,
       },
     );
@@ -321,30 +406,29 @@ test(
       const event = hooks.event!;
       const statePath = join(dir, INGEST_STATE_REL_PATH);
 
-      // `message.updated` primeiro: envia 1 lote de 20, deixa 3 pendentes.
+      // `message.updated` primeiro: turno ABERTO ⇒ nada sai (decisão 1).
       await event({
         event: { type: "message.updated", properties: { info: { sessionID: sessionId } } },
       });
-      const deadline1 = Date.now() + 20000;
-      while (loadState(statePath).sentBatchHashes.length === 0 && Date.now() < deadline1) {
-        await new Promise((r) => setTimeout(r, 100));
-      }
-      assert.equal(loadState(statePath).sentBatchHashes.length, 1);
-      // Ainda há o resto: o cursor está em msg_e2e_019 (20 lidas), não em msg_e2e_022.
-      assert.equal(loadState(statePath).sessions[sessionId]!.last_id, "msg_e2e_019");
+      await new Promise((r) => setTimeout(r, 500));
+      assert.equal(
+        loadState(statePath).sentBatchHashes.length,
+        0,
+        "turno aberto não é enviado por message.updated",
+      );
 
-      // `session.idle`: drena o resto (1 lote de 3) e zera os pendentes.
+      // `session.idle` afirma o fim do turno ⇒ envia e o cursor cobre as 3.
       await event({
         event: { type: "session.idle", properties: { sessionID: sessionId } },
       });
       const deadline2 = Date.now() + 20000;
-      while (loadState(statePath).sentBatchHashes.length < 2 && Date.now() < deadline2) {
+      while (loadState(statePath).sentBatchHashes.length < 1 && Date.now() < deadline2) {
         await new Promise((r) => setTimeout(r, 100));
       }
       const st = loadState(statePath);
-      assert.equal(st.sentBatchHashes.length, 2, "o resto deve ser enviado no idle");
-      assert.equal(st.sessions[sessionId]!.last_id, "msg_e2e_022", "cursor cobre as 23");
-      assert.ok(await waitForFact(marker), "o resto deve aparecer no grafo");
+      assert.equal(st.sentBatchHashes.length, 1, "o turno aberto é enviado no idle");
+      assert.equal(st.sessions[sessionId]!.last_id, "msg_e2e_002", "cursor cobre as 3");
+      assert.ok(await waitForFact(`${marker}_T0`), "o turno deve aparecer no grafo");
     } finally {
       await hooks.dispose?.();
       delete process.env.KILO_DB;
@@ -456,7 +540,7 @@ test(
       // Simula L-3 parcial: o CURSOR volta ao início (estado "perdido"), mas o
       // `sentBatchHashes` sobrevive — é a prova de idempotência. O lote é
       // relido; o hash barra o reenvio.
-      saveState(statePath, { sessions: {}, sentBatchHashes: [hash] });
+      saveState(statePath, { strategy: "turn-v1", sessions: {}, sentBatchHashes: [hash] });
 
       await event({
         event: { type: "message.updated", properties: { info: { sessionID: sessionId } } },
@@ -479,6 +563,166 @@ test(
         after,
         before,
         `episódios mudaram: [${before}] → [${after}] (duplicou)`,
+      );
+    } finally {
+      await hooks.dispose?.();
+      delete process.env.KILO_DB;
+      rmSync(base, { recursive: true, force: true });
+    }
+  },
+);
+
+// ---------------------------------------------------------------------------
+// E4-S7e — o que só o servidor prova: turno inteiro, continuação, flush por idade
+// ---------------------------------------------------------------------------
+
+test(
+  "e2e: turno inteiro vira um episódio com o pedido no topo",
+  { skip: !E2E },
+  async () => {
+    assert.ok(TOKEN, "E2E_INGEST_TOKEN (ou E2E_TOKEN) é obrigatório em E2E=1");
+    const base = mkdtempSync(join(tmpdir(), "graph-e2e-e4s7a-"));
+    const dir = join(base, WS);
+    const kiloDir = join(dir, ".kilo");
+    mkdirSync(kiloDir, { recursive: true });
+    const dbPath = join(kiloDir, "kilo.db");
+    const tokenFile = join(kiloDir, "graph-key.json");
+    writeFileSync(tokenFile, JSON.stringify({ token: TOKEN, workspace: WS, program: PROGRAM }));
+    const sessionId = `ses_e2e_${Date.now().toString(36)}`;
+    const marker = `SIRIUS_${Date.now().toString(36)}`;
+    process.env.KILO_DB = dbPath;
+    // 3 turnos de 3 mensagens de conteúdo cada.
+    await createTurnDb(dbPath, sessionId, [3, 3, 3], marker);
+
+    const hooks = await pluginModule.server(
+      { project: { worktree: dir }, client: runtimeClient(kiloDir) },
+      {
+        daemon: { url: MEMTIER_URL, token_file: tokenFile, program: PROGRAM, workspace: WS, health_timeout_ms: 3000 },
+        ingest: { enabled: true, batch_size: BATCH },
+        debug: true,
+      },
+    );
+    try {
+      const statePath = join(dir, INGEST_STATE_REL_PATH);
+      // `message.updated` no turno 2: o TURNO 1 (fechado pela fronteira) sai, e
+      // o laço para no turno 2 (aberto). Marca o 1º fato ANTES de asserir a
+      // ausência do 3º (o worker é serial, ~70-115 s/job).
+      await hooks.event!({
+        event: { type: "message.updated", properties: { info: { sessionID: sessionId } } },
+      });
+      // Só o TURNO 1 (fechado pela fronteira) foi enviado; o turno 2 ficou
+      // aberto. `waitForFact` no marcador do turno 1 antes de assertar o estado
+      // (o worker é serial: o 1º fato marca o processamento).
+      assert.ok(await waitForFact(`${marker}_T0`), "o turno 1 deve aparecer");
+      const st = loadState(statePath);
+      assert.equal(st.sentBatches?.length ?? 0, 1, "só o turno 1 foi enviado");
+      assert.equal(st.sessions[sessionId]?.last_id, "msg_e2e_002", "cursor no fim do turno 1");
+
+      // O corpo do 1º envio começa no PEDIDO: um episódio tem de conter o
+      // texto exclusivo da `user` abridora E o da resposta do turno 0.
+      const sameEpisode = await episodesForBoth(
+        MEMTIER_URL, WS, PROGRAM, TOKEN, "pedido do turno 0", `${marker}_T0 resposta 1`,
+      );
+      assert.ok(sameEpisode, "o episódio do turno 1 deve conter o pedido e as respostas");
+    } finally {
+      await hooks.dispose?.();
+      delete process.env.KILO_DB;
+      rmSync(base, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "e2e: turno que excede o cap gera continuação com o cabeçalho",
+  { skip: !E2E },
+  async () => {
+    assert.ok(TOKEN, "E2E_INGEST_TOKEN (ou E2E_TOKEN) é obrigatório em E2E=1");
+    const base = mkdtempSync(join(tmpdir(), "graph-e2e-e4s7b-"));
+    const dir = join(base, WS);
+    const kiloDir = join(dir, ".kilo");
+    mkdirSync(kiloDir, { recursive: true });
+    const dbPath = join(kiloDir, "kilo.db");
+    const tokenFile = join(kiloDir, "graph-key.json");
+    writeFileSync(tokenFile, JSON.stringify({ token: TOKEN, workspace: WS, program: PROGRAM }));
+    const sessionId = `ses_e2e_${Date.now().toString(36)}`;
+    const marker = `TAURUS_${Date.now().toString(36)}`;
+    process.env.KILO_DB = dbPath;
+    // Um turno de 70 mensagens de conteúdo (teto 60) ⇒ 2 fatias.
+    await createTurnDb(dbPath, sessionId, [70], marker);
+
+    const hooks = await pluginModule.server(
+      { project: { worktree: dir }, client: runtimeClient(kiloDir) },
+      {
+        daemon: { url: MEMTIER_URL, token_file: tokenFile, program: PROGRAM, workspace: WS, health_timeout_ms: 3000 },
+        ingest: { enabled: true, batch_size: 60 },
+        debug: true,
+      },
+    );
+    try {
+      const statePath = join(dir, INGEST_STATE_REL_PATH);
+      await hooks.event!({
+        event: { type: "session.idle", properties: { sessionID: sessionId } },
+      });
+      const deadline = Date.now() + 20000;
+      while ((loadState(statePath).sentBatches?.length ?? 0) < 2 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const st = loadState(statePath);
+      assert.equal(st.sentBatches?.length, 2, "duas fatias aceitas");
+      // A 2ª fatia leva o PEDIDO no topo: conteúdo exclusivo da continuação
+      // (`resposta 69`, só na 2ª fatia) tem de coabitar um episódio com o texto
+      // exclusivo do abridor (`pedido do turno 0`). Sem o cabeçalho, a 2ª fatia
+      // seria só respostas e os dois conjuntos de episódios seriam disjuntos.
+      // A 2ª fatia leva o PEDIDO no topo: o texto exclusivo da cauda
+      // (`resposta 69`, só na 2ª fatia) tem de coabitar um episódio com o do
+      // abridor (`pedido do turno 0`). Sem o cabeçalho, seriam disjuntos.
+      const sameEpisode = await episodesForBoth(
+        MEMTIER_URL, WS, PROGRAM, TOKEN, "pedido do turno 0", "resposta 69",
+      );
+      assert.ok(sameEpisode, "a continuação deve carregar o cabeçalho no mesmo episódio");
+    } finally {
+      await hooks.dispose?.();
+      delete process.env.KILO_DB;
+      rmSync(base, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "e2e: flush por idade envia o turno aberto",
+  { skip: !E2E },
+  async () => {
+    assert.ok(TOKEN, "E2E_INGEST_TOKEN (ou E2E_TOKEN) é obrigatório em E2E=1");
+    const base = mkdtempSync(join(tmpdir(), "graph-e2e-e4s7c-"));
+    const dir = join(base, WS);
+    const kiloDir = join(dir, ".kilo");
+    mkdirSync(kiloDir, { recursive: true });
+    const dbPath = join(kiloDir, "kilo.db");
+    const tokenFile = join(kiloDir, "graph-key.json");
+    writeFileSync(tokenFile, JSON.stringify({ token: TOKEN, workspace: WS, program: PROGRAM }));
+    const sessionId = `ses_e2e_${Date.now().toString(36)}`;
+    const marker = `AURIGA_${Date.now().toString(36)}`;
+    process.env.KILO_DB = dbPath;
+    await createTurnDb(dbPath, sessionId, [3], marker);
+
+    const hooks = await pluginModule.server(
+      { project: { worktree: dir }, client: runtimeClient(kiloDir) },
+      {
+        daemon: { url: MEMTIER_URL, token_file: tokenFile, program: PROGRAM, workspace: WS, health_timeout_ms: 3000 },
+        // Idade curta: o timer do hook dispara em ~1 s (a option não tem schema
+        // que rejeite a chave).
+        ingest: { enabled: true, batch_size: BATCH, turn_max_age_ms: 1000 },
+        debug: true,
+      },
+    );
+    try {
+      // Só `message.updated`: o turno fica aberto e o timer de idade o envia.
+      await hooks.event!({
+        event: { type: "message.updated", properties: { info: { sessionID: sessionId } } },
+      });
+      assert.ok(
+        await waitForFact(marker),
+        "o flush por idade deve ingerir o turno aberto",
       );
     } finally {
       await hooks.dispose?.();

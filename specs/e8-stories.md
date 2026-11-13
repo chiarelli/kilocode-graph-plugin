@@ -620,6 +620,13 @@ v1.1.0 o uuid vem na própria resposta de `code_search`, então:
 
 ## Histórico de revisão
 
+- **2026-11-13 — emenda de teto (RFC-005 §5.3).** `INSTRUCTION_MAX_CHARS` subiu de
+  **1000 para 1200** por decisão do dono, ao aprovar o gatilho de expansão
+  ("Expanda quando o fato for load-bearing e o bloco não cobrir"). A redação nova mede
+  **925** chars com código e **804** sem; sob o teto antigo restariam 75 chars de folga.
+  Onde esta spec diz "`≤ 1000 chars`" (S2: linhas ~462, ~497, ~651 e ~696), leia-se
+  "`≤ INSTRUCTION_MAX_CHARS`". O pin do teste passou a `assert.equal(…, 1200)`. Custo
+  adicional no pior caso: ~50 tokens/turno (1200/4 = 300 contra 250).
 - **2026-10-30** — criada a partir da RFC-001 rev. 5 (achados 1/2/5 fechados no
   memtier v1.1.0; resta plugin). Formato `[id=]`/`[ep=]` fixado; `score` e
   `depth` declarados fora de escopo; `instruction_enabled` com default `true`

@@ -17,9 +17,9 @@
  *   - 8: `output.system.push` (nunca substitui o prompt do host); idempotente;
  *     **nunca lança** (NFR-03); `output.system` fora da forma ⇒ não escreve.
  *
- * Custo: reenviado a cada turno, então o teto é contrato (`≤ 1000` chars; a
- * redação final mede 778 com código e 657 sem — medição registrada, não pin).
- * Unidade `chars/4` (ADR-009).
+ * Custo: reenviado a cada turno, então o teto é contrato (`≤ 1200` chars; a
+ * redação com o gatilho da RFC-005 mede 925 com código e 804 sem — medição
+ * registrada, não pin). Unidade `chars/4` (ADR-009).
  *
  * E9-S1: a instrução só cita parâmetro que o servidor (v1.2.0) aceita —
  * `depth` sai de `code_neighbors` (campo fixo em 1, `2` ⇒ 422) e
@@ -27,8 +27,20 @@
  * `memory_episodes` declara o lote máximo; a linha de `[ep=…]` carrega todos.
  */
 
-/** Teto do texto da instrução (chars). Reenviado a cada turno: é contrato. */
-export const INSTRUCTION_MAX_CHARS = 1000;
+/**
+ * Teto do texto da instrução (chars). Reenviado a cada turno: é contrato.
+ *
+ * Era 1000. Subiu para 1200 em 2026-11-13 (decisão do dono) para acomodar o
+ * gatilho de expansão da RFC-005 §5.3: a redação com o gatilho mede 925 com
+ * código e 804 sem, e os 75 chars de folga que restavam sob o teto antigo não
+ * deixavam espaço para evoluir o texto sem quebrar o CI a cada ajuste.
+ *
+ * O aumento custa ~50 tokens/turno no pior caso (1200/4 = 300 contra 250) e
+ * **não** muda nenhum limite do servidor: o teto de resposta do memtier é
+ * outro (`MAX_RESPONSE_TOKENS=16000`, ADR-009) e o watchdog do hook é de
+ * latência, não de tamanho.
+ */
+export const INSTRUCTION_MAX_CHARS = 1200;
 
 /** Dependências do hook — só config efetiva, sem I/O (ADR-004). */
 export interface SystemRuntime {
@@ -72,14 +84,56 @@ const INTRO =
   "O workspace tem um grafo via MCP. Os blocos graph-memory e graph-code são " +
   "uma AMOSTRA: cite pelo id e expanda o que faltar.";
 
-/** Parágrafo 2 — como expandir, com a chave de entrada de cada tool. */
+/**
+ * Gatilho de expansão (RFC-005 §5.3, decisão do dono em 2026-11-13).
+ *
+ * Antes: "Expanda pelas tools, com o id como chave" — dizia *como*, não
+ * *quando*. Consequência medida: expansão por reflexo em todo turno, e
+ * `memory_episodes` (o caminho mais caro, ~5.000 tokens) escolhido por ser o
+ * mais óbvio. O critério abaixo condiciona a expansão a o fato ser decisivo
+ * para a resposta.
+ */
+const TRIGGER =
+  "Expanda quando o fato for load-bearing e o bloco não cobrir; senão use o bloco.";
+
+/**
+ * Orçamento de `memory_episodes`. Verificado no servidor vivo (2026-11-13):
+ * 5 uuids ⇒ 200, 6 uuids ⇒ 422, uuid malformado ⇒ 422. Sem esta linha o modelo
+ * descobre o teto apanhando, e o 422 aborta a expansão inteira (a rota de
+ * memória não trunca — ver RFC-005 §2).
+ */
+const EPISODES_BUDGET = "[ep=…] aceita até 5 uuids: 6+ é 422. Peça os mais relevantes.";
+
+/**
+ * Parágrafo 2 — quando e em que ordem expandir, com a chave de entrada de cada
+ * tool.
+ *
+ * A **ordem das linhas é a ordem de uso** (RFC-005 §5.2/§5.3), medida por
+ * precisão do conteúdo, não por preço:
+ *   1. `memory_episode_facts` — fatos do MESMO episódio (irmãos de origem).
+ *      ~250 tokens por chamada e ~94% de fatos de domínio. Mais barato e mais
+ *      preciso: por isso vem primeiro, à frente de `memory_neighbors`.
+ *   2. `memory_neighbors` — fatos ligados por ARESTA nomeada, de outra origem.
+ *      Mesmo volume de fatos novos que (1), mas só ~80% de domínio: 20% das
+ *      arestas são de processo (`CO_ANALYZED_WITH` e afins). Útil quando a
+ *      pergunta é de dependência ("o que usa isso", "onde está definido");
+ *      ruído quando a pergunta é "o que foi decidido neste turno".
+ *   3. `memory_episodes` — texto bruto da conversa. ~5.000 tokens para os top-5
+ *      e apenas ~10% dos chars vêm do `user`. Só para proveniência/citação
+ *      literal, nunca para "dar contexto".
+ *   4. `recall` — busca nova, não expansão.
+ *
+ * A qualificação "só p/ dependência" e "só p/ citação" é deliberada: sem ela o
+ * modelo trata as três como equivalentes e escolhe a mais óbvia (episódios).
+ */
 function expansionParagraph(rt: SystemRuntime): string {
   const lines = [
     // `next_cursor` é o campo de SAÍDA; a entrada se chama `cursor`. Medido no
     // v1.2.0: passar `next_cursor` como argumento é ignorado em silêncio.
-    "- memory_neighbors (uuid de [id=…]; limit ≤25, cursor de next_cursor): vizinhos.",
-    "- memory_episode_facts (uuid de [ep=…]): fatos do episódio.",
-    "- memory_episodes (uuids de [ep=…], até 5): texto do episódio.",
+    "- memory_episode_facts (uuid de [ep=…]): fatos do episódio — 1º passo.",
+    "- memory_neighbors (uuid de [id=…]; limit ≤25, cursor de next_cursor): " +
+      "vizinhos — só p/ dependência.",
+    "- memory_episodes (uuids de [ep=…], até 5): texto do episódio — só p/ citação.",
     "- recall (query; as_of, depth, entity_types): outra busca.",
   ];
   if (rt.codeIndexEnabled) {
@@ -90,7 +144,7 @@ function expansionParagraph(rt: SystemRuntime): string {
       "- code_search (query; labels, min_score): outra busca.",
     );
   }
-  return `Expanda pelas tools, com o id como chave:\n${lines.join("\n")}`;
+  return `${TRIGGER}\n${lines.join("\n")}\n${EPISODES_BUDGET}`;
 }
 
 /** Parágrafo 3 — vocabulário dos ids + semântica de `truncated` (sem nome de tool). */

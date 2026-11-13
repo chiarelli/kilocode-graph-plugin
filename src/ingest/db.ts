@@ -126,14 +126,41 @@ export interface SessionCursor {
   last_id: string;
 }
 
-/** Resultado de uma leitura do banco em torno do cursor. */
-export interface ReadBatch {
-  /** Mensagens com texto (user/assistant), na ordem do banco. */
+/**
+ * Fatia de um turno, pronta para virar episódio (E4-S7a).
+ *
+ * `closed` e `more` **não** são independentes: só existem três combinações
+ * (decisão 3 da spec) — `(true,false)` turno terminou, `(true,true)` fatia
+ * intermediária de um turno grande (a próxima é continuação) e `(false,false)`
+ * turno aberto (não enviar em `message.updated`). `closed=true` com
+ * `more=true` só aparece quando o teto (mensagens ou bytes) fecha a fatia no
+ * meio do turno.
+ */
+export interface TurnRead {
+  /** Mensagens COM CONTEÚDO da fatia, na ordem do banco. */
   messages: IngestMessage[];
-  /** Par `(time_created, id)` do último rolê LIDO (avança o cursor), ou `null`. */
+  /** `user` que abriu o turno (`null` em turno sem cabeçalho). */
+  opener: IngestMessage | null;
+  /** `true` = esta fatia é continuação (o abridor NÃO está em `messages`). */
+  isContinuation: boolean;
+  /** Cursor da última linha do turno ESCANEADA e consumível (inclui cauda sem conteúdo). */
   last: SessionCursor | null;
-  /** Nº de LINHAS lidas (não só as com texto) — decide o limiar do gatilho. */
+  /** Linhas escaneadas nesta passada (inclui sem conteúdo e a espiada de `more`). */
   rows: number;
+  /** `true` = a fatia está fechada e pode ser enviada. */
+  closed: boolean;
+  /** `true` ⇒ o turno fechou e ainda há mais conteúdo dele (continuação). */
+  more: boolean;
+}
+
+/** Limites de uma leitura de turno. */
+export interface TurnLimits {
+  /** Teto de mensagens COM CONTEÚDO na fatia. */
+  maxMessages: number;
+  /** Teto de BYTES do corpo (inclui o cabeçalho/abridor). */
+  maxBytes: number;
+  /** `true` = tratar o turno aberto como fechado (idade vencida/`drainAll`). */
+  closedByAge: boolean;
 }
 
 /** Backend falso/injetável construído sobre uma função `query` (teste). */
@@ -321,7 +348,7 @@ function reconstructContent(
       continue;
     }
     // `JSON.parse` de `"null"`/`"123"`/`'"x"'` NÃO é um objeto: sem este guard,
-    // `p.type` lançaria `TypeError`, que `readBatch` classificaria como falha
+    // `p.type` lançaria `TypeError`, que `readTurn` classificaria como falha
     // TRANSITÓRIA de leitura (`IngestReadError`) — o cursor nunca avançaria e a
     // linha reprocessaria para sempre (achado da revisão adversarial). Não-objeto
     // é linha de `part` corrompida: pula (é irrecuperável), não trava.
@@ -342,90 +369,430 @@ function reconstructContent(
   return "";
 }
 
-/**
- * Lê até `limit` mensagens da sessão **após** o cursor, na ordem
- * `(time_created, id)` — sem `OFFSET` (ADR-008). Só user/assistant com texto
- * viram `messages`; o cursor avança sobre o último rolê **lido** (inclusive os
- * sem texto, para não travar o limiar).
- */
-export function readBatch(
+/** Tamanho da página interna de `readTurn` (spec S7a). */
+const TURN_PAGE_SIZE = 256;
+
+/** Query keyset da sessão após o cursor (sem `OFFSET`, ADR-008). */
+const MESSAGE_AFTER_CURSOR_SQL =
+  "SELECT id, time_created, data FROM message " +
+  "WHERE session_id = ? " +
+  "AND (time_created > ? OR (time_created = ? AND id > ?)) " +
+  "ORDER BY time_created ASC, id ASC";
+
+/** Lê uma página de `message`; falha vira `IngestReadError` (transitória). */
+function readMessagePage(
   backend: SqliteBackend,
   sessionId: string,
-  cursor: SessionCursor,
+  after: SessionCursor,
   limit: number,
-  onPoison?: (msgId: string) => void,
-): ReadBatch {
-  let rows: DbRow[];
+): DbRow[] {
   try {
-    rows = backend.query(
-      "SELECT id, time_created, data FROM message " +
-        "WHERE session_id = ? " +
-        "AND (time_created > ? OR (time_created = ? AND id > ?)) " +
-        "ORDER BY time_created ASC, id ASC LIMIT ?",
-      [sessionId, cursor.last_ts, cursor.last_ts, cursor.last_id, limit],
-    );
+    return backend.query(`${MESSAGE_AFTER_CURSOR_SQL} LIMIT ?`, [
+      sessionId,
+      after.last_ts,
+      after.last_ts,
+      after.last_id,
+      limit,
+    ]);
   } catch (err) {
     // Leitura do banco falhou (ocupado/WAL): aborta SEM avançar o cursor — o
     // próximo gatilho relê o mesmo lote (nada é perdido nem enviado).
     throw new IngestReadError(`leitura de message falhou (${sessionId})`, err);
   }
+}
 
-  const messages: IngestMessage[] = [];
-  let last: SessionCursor | null = null;
-  for (const row of rows) {
-    const id = typeof row.id === "string" ? row.id : "";
-    // `time_created` é `integer NOT NULL` no banco real, mas `Number(null)===0`
-    // e `Number("")===0` são finitos — um valor ausente viraria epoch 0 e
-    // poluiria o `reference_time` do lote. Só aceita número ou string numérica
-    // (nunca `null`/vazio/booleano). Linha sem ts válido é pulada.
-    const ts = coerceEpoch(row.time_created);
-    if (!id || ts === null) continue;
+/**
+ * Leitor **lazy** de páginas com cursor keyset. Avança o cursor interno pelo
+ * último `(time_created, id)` válido da página, então a próxima página continua
+ * onde a anterior parou — nunca `OFFSET`.
+ *
+ * Linha sem `(time_created, id)` válido **não** pode avançar o keyset. Se a
+ * página cheia termina nessas linhas, elas reaparecem na página seguinte com a
+ * mesma chave; por isso o leitor conta a cauda inválida já entregue
+ * (`skipPrefix`) e a descarta na releitura. Uma página inteira sem nenhuma
+ * chave válida não pode progredir: o leitor **para** (`stalled`) em vez de
+ * girar sobre a mesma página para sempre.
+ */
+function makeMessageReader(
+  backend: SqliteBackend,
+  sessionId: string,
+  cursor: SessionCursor,
+): { next: () => DbRow | null; stalled: () => boolean } {
+  let after: SessionCursor = cursor;
+  let buffer: DbRow[] = [];
+  let index = 0;
+  let skipPrefix = 0;
+  let fetched = false;
+  let pageFull = false;
+  let stalled = false;
+  return {
+    stalled: () => stalled,
+    next: () => {
+      for (;;) {
+        if (skipPrefix > 0) {
+          // Cauda inválida já entregue: descarta a repetição do prefixo.
+          const drop = Math.min(skipPrefix, buffer.length - index);
+          index += drop;
+          skipPrefix -= drop;
+          if (index < buffer.length) return buffer[index++]!;
+        } else if (index < buffer.length) {
+          return buffer[index++]!;
+        }
+        if (fetched && !pageFull) return null;
+        buffer = readMessagePage(backend, sessionId, after, TURN_PAGE_SIZE);
+        index = 0;
+        fetched = true;
+        pageFull = buffer.length === TURN_PAGE_SIZE;
+        if (buffer.length === 0) return null;
+        // Último índice com chave válida; a cauda depois dele não avança.
+        let lastValid = -1;
+        for (let i = 0; i < buffer.length; i++) {
+          const id = typeof buffer[i]!.id === "string" ? buffer[i]!.id : "";
+          if (id && coerceEpoch(buffer[i]!.time_created) !== null) lastValid = i;
+        }
+        if (lastValid < 0) {
+          // Nenhuma chave para avançar: a mesma página voltaria idêntica.
+          stalled = true;
+          buffer = [];
+          index = 0;
+          pageFull = false;
+          return null;
+        }
+        const tail = buffer[lastValid]!;
+        after = {
+          last_ts: coerceEpoch(tail.time_created)!,
+          last_id: String(tail.id),
+        };
+        // A próxima página repete as linhas após `lastValid`.
+        skipPrefix = buffer.length - 1 - lastValid;
+      }
+    },
+  };
+}
 
-    const raw = row.data;
-    if (typeof raw !== "string") {
-      // Rolê sem payload textual: não há conteúdo a ler; avança (não trava).
-      last = { last_ts: ts, last_id: id };
-      continue;
-    }
-    let rawParsed: unknown;
+/** Linha decodificada de `message` (só o que a leitura de turno precisa). */
+interface DecodedRow {
+  cursor: SessionCursor;
+  role: "user" | "assistant";
+  /** Texto reconstruído; `""` = sem conteúdo (não conta como mensagem). */
+  content: string;
+}
+
+/**
+ * Decodifica uma linha crua. Linhas inválidas/veneno são **consumíveis** mas
+ * não viram mensagem: devolve `{ cursor }` sem `role` (o chamador avança o
+ * cursor e segue). Falha de leitura de `part` lança — nunca vira "sem texto".
+ */
+function decodeMessageRow(
+  backend: SqliteBackend,
+  row: DbRow,
+  onPoison?: (msgId: string) => void,
+): DecodedRow | null {
+  const id = typeof row.id === "string" ? row.id : "";
+  const ts = coerceEpoch(row.time_created);
+  if (!id || ts === null) return null;
+  const cursor: SessionCursor = { last_ts: ts, last_id: id };
+  const raw = row.data;
+  if (typeof raw !== "string") return { cursor, role: "assistant", content: "" };
+  let rawParsed: unknown;
+  try {
+    rawParsed = JSON.parse(raw);
+  } catch {
+    // Linha "veneno": irrecuperável reprocessando, então o cursor avança — mas
+    // é registrado, nunca silencioso.
+    onPoison?.(id);
+    return { cursor, role: "assistant", content: "" };
+  }
+  if (rawParsed === null || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+    onPoison?.(id);
+    return { cursor, role: "assistant", content: "" };
+  }
+  const parsed = rawParsed as { role?: unknown; mode?: unknown; summary?: unknown };
+  if (!isIngestRole(parsed.role)) {
+    // `role` fora de user/assistant: consumível, sem conteúdo.
+    return { cursor, role: "assistant", content: "" };
+  }
+  let content: string;
+  try {
+    content = reconstructContent(backend, id, parsed);
+  } catch (err) {
+    throw new IngestReadError(`leitura de part falhou (${msgIdSafe(id)})`, err);
+  }
+  return { cursor, role: parsed.role, content };
+}
+
+/** Bytes UTF-8 de uma linha renderizada do corpo (`role: content`). */
+function renderedLineBytes(m: IngestMessage): number {
+  return Buffer.byteLength(`${m.role}: ${m.content}`, "utf8");
+}
+
+/**
+ * Bytes do corpo que a fatia produziria. Espelha `renderBody`: separador
+ * `\n\n` entre linhas e, na continuação, o abridor no topo (decisão 5).
+ */
+function sliceBodyBytes(
+  messages: IngestMessage[],
+  opener: IngestMessage | null,
+  includeOpener: boolean,
+): number {
+  const lines: IngestMessage[] = includeOpener && opener ? [opener, ...messages] : messages;
+  if (lines.length === 0) return 0;
+  let total = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (i > 0) total += 2; // "\n\n"
+    total += renderedLineBytes(lines[i]!);
+  }
+  return total;
+}
+
+/**
+ * Busca **para trás** o último `user` **com conteúdo** com
+ * `(time_created, id) <= cursor` — o abridor do turno corrente. É o que dá
+ * `opener` às fatias de continuação e o que a migração usa para recuar o
+ * cursor (decisão 11). Nunca lança por linha veneno: só `IngestReadError` na
+ * falha de leitura.
+ */
+export function findTurnOpener(
+  backend: SqliteBackend,
+  sessionId: string,
+  cursor: SessionCursor,
+  onPoison?: (msgId: string) => void,
+): IngestMessage | null {
+  const sql =
+    "SELECT id, time_created, data FROM message " +
+    "WHERE session_id = ? " +
+    "AND (time_created < ? OR (time_created = ? AND id <= ?)) " +
+    "ORDER BY time_created DESC, id DESC LIMIT ?";
+  // Chave inicial = cursor. Cada página só pode **recuar** a chave; se uma
+  // página cheia não recuar nada, a mesma página voltaria para sempre.
+  let after: SessionCursor = cursor;
+  for (;;) {
+    let rows: DbRow[];
     try {
-      rawParsed = JSON.parse(raw);
-    } catch {
-      // Linha "veneno": o `data` não é JSON. Não é recuperável reprocessando
-      // (o conteúdo é irrecuperável de fato), então o cursor avança — mas é
-      // **registrado**, nunca silencioso.
-      last = { last_ts: ts, last_id: id };
-      onPoison?.(id);
-      continue;
-    }
-    // `"null"`/`"123"`/`'"x"'`/`"[]"` são JSON válido mas não-objeto: sem este
-    // guard, `parsed.role` lançaria `TypeError` FORA do `try` acima, e o cursor
-    // nunca avançaria (linha veneno reprocessada para sempre). Pula e registra.
-    if (rawParsed === null || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
-      last = { last_ts: ts, last_id: id };
-      onPoison?.(id);
-      continue;
-    }
-    const parsed = rawParsed as { role?: unknown; mode?: unknown; summary?: unknown };
-    if (!isIngestRole(parsed.role)) {
-      last = { last_ts: ts, last_id: id };
-      continue;
-    }
-    let content: string;
-    try {
-      content = reconstructContent(backend, id, parsed);
+      rows = backend.query(sql, [
+        sessionId,
+        after.last_ts,
+        after.last_ts,
+        after.last_id,
+        TURN_PAGE_SIZE,
+      ]);
     } catch (err) {
-      // Os `part` não puderam ser lidos: NÃO avança o cursor (nem marca este
-      // rolê como lido) — a mensagem será relida no próximo gatilho. Lança para
-      // a rotina degradar sem enviar um lote incompleto.
-      throw new IngestReadError(`leitura de part falhou (${msgIdSafe(id)})`, err);
+      throw new IngestReadError(`leitura de message falhou (${sessionId})`, err);
     }
-    last = { last_ts: ts, last_id: id };
-    if (!content) continue;
-    messages.push({ id, role: parsed.role, content, time_created: ts });
+    if (rows.length === 0) return null;
+    let advanced = false;
+    for (const row of rows) {
+      const id = typeof row.id === "string" ? row.id : "";
+      const ts = coerceEpoch(row.time_created);
+      if (!id || ts === null) continue;
+      const decoded = decodeMessageRow(backend, row, onPoison);
+      if (decoded && decoded.role === "user" && decoded.content !== "") {
+        return {
+          id,
+          role: "user",
+          content: decoded.content,
+          time_created: ts,
+        };
+      }
+      if (ts < after.last_ts || (ts === after.last_ts && id < after.last_id)) {
+        after = { last_ts: ts, last_id: id };
+        advanced = true;
+      }
+    }
+    // Página cheia sem retroceder a chave: parar evita repetir a mesma página.
+    if (rows.length < TURN_PAGE_SIZE || !advanced) return null;
+  }
+}
+
+/**
+ * Cursor imediatamente **anterior** à linha `message` dada (ordem
+ * `(time_created, id)`), ou `{0,""}` quando não há linha antes — é o recuo
+ * deliberado da migração (decisão 11).
+ *
+ * Usa a query reversa, não aritmética de `time_created - 1`: ids são texto e
+ * subtrair 1 do ts releria linhas de outro turno quando há empates no mesmo
+ * milissegundo. Linhas anteriores sem `(time_created, id)` válido são **puladas**
+ * (nunca colapsam para `{0,""}`): o recuo para a linha mais próxima utilizável,
+ * como fazem `findTurnOpener` e `makeMessageReader`.
+ */
+export function cursorBefore(
+  backend: SqliteBackend,
+  sessionId: string,
+  message: IngestMessage,
+): SessionCursor {
+  const sql =
+    "SELECT id, time_created, data FROM message " +
+    "WHERE session_id = ? " +
+    "AND (time_created < ? OR (time_created = ? AND id < ?)) " +
+    "ORDER BY time_created DESC, id DESC LIMIT ?";
+  let aTs = message.time_created;
+  let aId = message.id;
+  for (;;) {
+    let rows: DbRow[];
+    try {
+      rows = backend.query(sql, [sessionId, aTs, aTs, aId, TURN_PAGE_SIZE]);
+    } catch (err) {
+      throw new IngestReadError(`leitura de message falhou (${sessionId})`, err);
+    }
+    if (rows.length === 0) return { last_ts: 0, last_id: "" };
+    let advanced = false;
+    for (const row of rows) {
+      const id = typeof row.id === "string" ? row.id : "";
+      const ts = coerceEpoch(row.time_created);
+      if (id && ts !== null) return { last_ts: ts, last_id: id };
+      // Sem chave válida: não pode ser o cursor. Se a linha ainda tiver ts,
+      // usa-o só para continuar a varredura para trás.
+      if (ts !== null && (ts < aTs || (ts === aTs && id < aId))) {
+        aTs = ts;
+        aId = id;
+        advanced = true;
+      }
+    }
+    // Página cheia sem retroceder: parar (nunca girar sobre a mesma página).
+    if (rows.length < TURN_PAGE_SIZE || !advanced) return { last_ts: 0, last_id: "" };
+  }
+}
+
+/**
+ * Lê **um turno** (ou a próxima fatia dele) após o cursor (E4-S7a).
+ *
+ * Unidade de parada: fronteira de turno (próximo `user` **com conteúdo**), teto
+ * de mensagens com conteúdo, teto de bytes do corpo, `closedByAge` ou fim da
+ * sessão. Pagina internamente porque o tamanho do turno não é conhecido a
+ * priori.
+ *
+ * Disciplina do cursor (decisão 6): `last` é a última linha **escaneada e
+ * consumível** do turno — inclui a cauda sem conteúdo (tool/reasoning), exclui
+ * a `user` de fronteira e tudo depois dela. A espiada feita para decidir `more`
+ * **não** é consumida, mas conta em `rows`.
+ */
+export function readTurn(
+  backend: SqliteBackend,
+  sessionId: string,
+  cursor: SessionCursor,
+  limits: TurnLimits,
+  onPoison?: (msgId: string) => void,
+): TurnRead {
+  const maxMessages = limits.maxMessages > 0 ? limits.maxMessages : Number.POSITIVE_INFINITY;
+  const maxBytes = limits.maxBytes > 0 ? limits.maxBytes : Number.POSITIVE_INFINITY;
+  const reader = makeMessageReader(backend, sessionId, cursor);
+  const messages: IngestMessage[] = [];
+  // O abridor é resolvido na primeira mensagem de conteúdo: se ela é `user`, o
+  // turno começa aqui; se é `assistant`, o cursor está no meio de um turno e o
+  // abridor vem do lookup reverso (decisão 11).
+  let opener: IngestMessage | null = null;
+  let openerResolved = false;
+  let last: SessionCursor | null = null;
+  let rows = 0;
+  let closed = false;
+  let more = false;
+
+  /** Resolve o abridor na 1ª mensagem de conteúdo da fatia. */
+  const resolveOpener = (first: IngestMessage): void => {
+    if (openerResolved) return;
+    openerResolved = true;
+    opener =
+      first.role === "user"
+        ? first
+        : findTurnOpener(backend, sessionId, cursor, onPoison);
+  };
+
+  /** `true` quando o abridor desta fatia não está entre as `messages`. */
+  const openerOutside = (): boolean =>
+    opener !== null && (messages.length === 0 || messages[0]!.id !== opener.id);
+
+  for (;;) {
+    const row = reader.next();
+    if (row === null) {
+      // Fim da sessão. Um turno no fim segue **aberto** (pode receber mais
+      // mensagens), com duas exceções: a fatia já bateu o teto de mensagens
+      // (`(true,false)` = "teto na última fatia") e a fatia é continuação (o
+      // turno já foi partido; este é o resto dele).
+      if (messages.length > 0 && (messages.length >= maxMessages || openerOutside())) {
+        closed = true;
+      }
+      break;
+    }
+    rows += 1;
+    const decoded = decodeMessageRow(backend, row, onPoison);
+    if (!decoded) continue; // linha sem id/ts válido: não é consumível
+    if (decoded.content === "") {
+      last = decoded.cursor; // cauda sem conteúdo: consumível
+      continue;
+    }
+    // Fronteira: `user` com conteúdo depois de o turno já ter conteúdo. Não
+    // consome — a âncora do próximo turno precisa sobreviver (decisão 6).
+    if (decoded.role === "user" && messages.length > 0) {
+      closed = true;
+      break;
+    }
+    const firstOfSlice = messages.length === 0;
+    if (firstOfSlice) {
+      resolveOpener({
+        id: decoded.cursor.last_id,
+        role: decoded.role,
+        content: decoded.content,
+        time_created: decoded.cursor.last_ts,
+      });
+    }
+    // Teto de mensagens: a mensagem entra inteira ou vai inteira para a fatia
+    // seguinte (decisão 4) — nunca é picada. O `user` de fronteira já foi
+    // tratado acima, então esta mensagem é conteúdo que continua o turno.
+    if (messages.length >= maxMessages) {
+      more = true;
+      closed = true;
+      break;
+    }
+    const message: IngestMessage = {
+      id: decoded.cursor.last_id,
+      role: decoded.role,
+      content: decoded.content,
+      time_created: decoded.cursor.last_ts,
+    };
+    // Teto de bytes: o cabeçalho conta no orçamento. Uma fatia vazia aceita a
+    // mensagem mesmo acima do teto (1 mensagem sozinha é caso legítimo).
+    if (
+      messages.length > 0 &&
+      sliceBodyBytes([...messages, message], opener, openerOutside()) > maxBytes
+    ) {
+      more = true;
+      closed = true;
+      break;
+    }
+    messages.push(message);
+    last = decoded.cursor;
   }
 
-  return { messages, last, rows: rows.length };
+  if (!closed && limits.closedByAge) closed = true;
+  // Leitor parado (`stalled`): a página inteira não tem `(time_created, id)`
+  // válido, então não há como avançar nem o que consumir. Fechar a fatia evita
+  // devolver `closed=false` com `last=null` (decisão 6, parte 2: nunca "avança
+  // zero" com o turno aberto) — o chamador vê `cursorAdvanced=false` e para.
+  if (!closed && (reader.stalled() || (rows > 0 && last === null))) closed = true;
+  // `more` só existe com `closed` (tabela de decisão 3); por construção o par
+  // proibido `closed=false, more=true` é impossível.
+  return {
+    messages,
+    opener,
+    isContinuation: messages.length > 0 && openerOutside(),
+    last,
+    rows,
+    closed,
+    more,
+  };
+}
+
+/**
+ * `true` quando **não há nenhuma linha** após o cursor (fim da sessão). É a
+ * condição de terminação do dreno — `rows` é métrica, não parada (decisão 12).
+ */
+export function isExhausted(
+  backend: SqliteBackend,
+  sessionId: string,
+  cursor: SessionCursor,
+): boolean {
+  const rows = readMessagePage(backend, sessionId, cursor, 1);
+  return rows.length === 0;
 }
 
 /** ID para mensagem de erro (o próprio id já é string; guarda contra vazio). */

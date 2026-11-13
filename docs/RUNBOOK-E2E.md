@@ -51,8 +51,8 @@ E2E=1 node --test tests/e2e/test_e2e_health.test.ts            # 2/2
 # alfa
 E2E=1 E2E_TOKEN=e2e-tok-a node --test tests/e2e/test_e2e_lifecycle.test.ts      # 1/1
 E2E=1 E2E_TOKEN=e2e-tok-a node --test tests/e2e/test_e2e_recall_inject.test.ts  # 2/2
-# ingest (E4): 4 casos; lento (worker serial) — ~5 min
-E2E=1 E2E_INGEST_TOKEN=e2e-tok-a node --test tests/e2e/test_e2e_ingest.test.ts  # 4/4
+# ingest (E4): 7 casos; lento (worker serial) — ~8 min
+E2E=1 E2E_INGEST_TOKEN=e2e-tok-a node --test tests/e2e/test_e2e_ingest.test.ts  # 7/7
 
 # beta
 E2E=1 E2E_CODE_TOKEN=e2e-tok-b node --test tests/e2e/test_e2e_collector.test.ts   # 1/1
@@ -135,8 +135,14 @@ A suíte `provision` e a `health` são auto-consistentes (derivam dos dois lados
 
 ## Suíte `ingest` (E4) — notas
 
-- 4 casos: (1) lote real ⇒ grafo; (2) `message.updated` abaixo do limiar não
-  reenvia; (3) `session.idle` drena o resto; (4) reprocessar não duplica.
+- 7 casos: (1) lote real ⇒ grafo; (2) segundo `message.updated` com o cursor
+  avançado não reenvia; (3) `session.idle` fecha e envia o turno **aberto**;
+  (4) reprocessar não duplica; (5) o turno inteiro vira **um** episódio com o
+  pedido no topo; (6) turno acima do cap de 60 gera 2 fatias com o cabeçalho na
+  continuação; (7) o **flush por idade** envia o turno aberto.
+- Desde a E4-S7 **não há limiar por linhas**: um `message.updated` só envia turno
+  **fechado**; a fixture cria **um turno** (1 `user` + assistants), não mensagens
+  alternadas 1:1 (que criavam um turno por par e testavam um mundo inexistente).
 - O workspace é o mesmo (`alfa`) das suítes de memória e **acumula execuções**;
   o teste usa um **projeto único por execução** no marcador para evitar que a
   supersessão (fato contraditório) esconda o marcador do recall.

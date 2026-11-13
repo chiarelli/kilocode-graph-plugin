@@ -167,6 +167,49 @@ test("instruction_tool_lines_pin_params: cada linha cita os campos do contrato",
   }
 });
 
+// --- RFC-005 §5.3: gatilho de expansão (decisão de 2026-11-13) --------------
+
+test("instruction_expansion_trigger: declara QUANDO expandir, não só como", () => {
+  // O texto antigo ("Expanda pelas tools, com o id como chave") dizia como.
+  // Sem o critério, a expansão vira reflexo e `memory_episodes` (o caminho de
+  // ~5.000 tokens) é escolhido por ser o mais óbvio. RFC-005 §5.3.
+  const para2 = instruction({ codeIndexEnabled: true }).split("\n\n")[1]!;
+  assert.ok(para2.includes("load-bearing"), para2);
+  assert.ok(para2.includes("senão use o bloco"), para2);
+  // O gatilho vem ANTES das linhas de tool: é condição, não rodapé.
+  const triggerAt = para2.indexOf("load-bearing");
+  const firstToolAt = para2.indexOf("- memory_episode_facts");
+  assert.ok(triggerAt >= 0 && triggerAt < firstToolAt, "gatilho deve preceder a 1ª tool");
+});
+
+test("instruction_expansion_order: episode_facts antes de neighbors e de episodes", () => {
+  // A ordem das linhas É a ordem de uso (RFC-005 §5.2): `episode-facts` é o
+  // mais barato (~250 tokens) e o mais preciso (~94% de fatos de domínio);
+  // `neighbors` traz ~80% de domínio; `episodes` custa ~5.000 tokens.
+  const para2 = instruction({ codeIndexEnabled: true }).split("\n\n")[1]!;
+  const at = (tool: string) => para2.indexOf(`- ${tool} (`);
+  assert.ok(at("memory_episode_facts") < at("memory_neighbors"), para2);
+  assert.ok(at("memory_neighbors") < at("memory_episodes"), para2);
+  assert.ok(at("memory_episodes") < at("recall"), para2);
+});
+
+test("instruction_expansion_qualifiers: episodes e neighbors restritos ao seu caso", () => {
+  // Sem a qualificação o modelo trata as três tools como equivalentes e
+  // escolhe a mais óbvia. "só p/ citação" e "só p/ dependência" são contrato.
+  const text = instruction({ codeIndexEnabled: true });
+  assert.ok(toolLine(text, "memory_episodes").includes("citação"));
+  assert.ok(toolLine(text, "memory_neighbors").includes("dependência"));
+  assert.ok(toolLine(text, "memory_episode_facts").includes("1º passo"));
+});
+
+test("instruction_episodes_budget_422: avisa o teto de 5 antes de o modelo errar", () => {
+  // Verificado no servidor vivo (2026-11-13): 5 uuids ⇒ 200, 6 ⇒ 422. A rota
+  // de memória NÃO trunca (RFC-005 §2), então o 422 aborta a expansão inteira.
+  const para2 = instruction({ codeIndexEnabled: true }).split("\n\n")[1]!;
+  assert.ok(para2.includes("até 5 uuids"), para2);
+  assert.ok(para2.includes("422"), para2);
+});
+
 test("instruction_cursor_mapping: ensina `cursor` como a entrada de next_cursor", () => {
   const text = instruction({ codeIndexEnabled: true });
   // Medido no v1.2.0: `next_cursor` como ARGUMENTO é ignorado em silêncio; o
@@ -269,7 +312,7 @@ test("instruction_cost_ceiling: texto ≤ INSTRUCTION_MAX_CHARS nos dois modos",
     mem.length <= INSTRUCTION_MAX_CHARS,
     `instrução sem código com ${mem.length} chars estoura o teto ${INSTRUCTION_MAX_CHARS}`,
   );
-  assert.equal(INSTRUCTION_MAX_CHARS, 1000);
+  assert.equal(INSTRUCTION_MAX_CHARS, 1200);
 });
 
 test("instruction_present_lists_six: com código ⇒ as 6 tools (4 memória + 2 código)", () => {

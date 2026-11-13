@@ -273,6 +273,16 @@ round-trip e caminho de falha novo). O E2E desta story roda contra o v1.2.0; o c
 qualquer ajuste de vírgula uma falha de teste sem violação de contrato. Os valores 752/631
 ficam como **medição registrada** nesta spec e no commit, não como pin. O pino é o teto.
 
+> **Emenda 2026-11-13 (RFC-005 §5.3) — teto subiu para 1200.** Decisão do dono ao
+> aprovar o gatilho de expansão de `memory_episode_facts`. O texto novo mede **925**
+> com código e **804** sem, o que deixava apenas 75 chars sob o teto de 1000 — sem
+> espaço para evoluir a redação. `INSTRUCTION_MAX_CHARS=1200`
+> (`src/hooks/system.ts:31`) e o pin do teste passou a `assert.equal(…, 1200)`
+> (`tests/e8_s2.test.ts`). A regra de não asserir o valor **medido** (só o teto)
+> continua valendo. Critérios de aceite da E9-S1 que dizem "≤ 1000" leem-se como
+> "≤ `INSTRUCTION_MAX_CHARS`". O teto de **resposta** do servidor
+> (`MAX_RESPONSE_TOKENS=16000`) não muda — é outro limite.
+
 **E2E dos parâmetros (S1):**
 
 | teste | arquivo | o que faz |
