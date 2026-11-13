@@ -143,6 +143,14 @@ incremental via `git diff --diff-filter=D` (`chunks: []`). Delta **por commit**;
 mudanças não-commitadas ficam fora (FR-507). Ver
 [`docs/rfc/002`](docs/rfc/002-sync-de-delta-em-runtime.md).
 
+**Ingestão manual de sessões (E4-S6).** O mesmo CLI ingere sessões do Kilo sob
+demanda, sempre da **mais antiga para a mais nova** (`time_created ASC`), com
+três seletores **mutuamente exclusivos**: `--ingest <id> [<id> ...]`,
+`--ingest recent[~N]` (as **N mais recentes no total**; `recent` ≡ `recent~1`)
+e `--ingest --all`. A resolução é **tudo-ou-nada**: um id inexistente ou de
+outro workspace aborta com exit 2 antes de qualquer efeito. Ver
+[`src/cli.ts`](src/cli.ts) e [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#ingest--a-rotina-de-ingestão-e4).
+
 ## Não-objetivos
 
 - Implementar o provider de memória (é do **memtier**).

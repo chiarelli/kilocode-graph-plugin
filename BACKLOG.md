@@ -151,6 +151,23 @@ Convenções válidas para todas as epics:
 - [x] **E4-S3** — `session.idle` drena tudo + o resto (mesma rotina; trava por sessão)
 - [x] **E4-S4** — Limitações L-1/L-2/L-3 como critério de aceite (decisão do dono)
 - [x] **E4-S5** — Fechamento: E2E real, docs coerentes, zero marcadores
+- [ ] **E4-S6** — **Seleção de sessões no CLI** (spec:
+      [`specs/e4-s6-selecao-ingestao-stories.md`](specs/e4-s6-selecao-ingestao-stories.md)):
+      `--ingest` aceita **lista por espaço** (hoje só o 1º token vale e os demais
+      são descartados em silêncio ⇒ exit 0 falso-sucesso) e **`recent[~N]`**
+      (`recent` ≡ `recent~1` = a mais nova; `recent~3` = as **3 mais recentes
+      no total** — `N` é o TOTAL de sessões; `recent~0` é erro).
+      Seletores (`session_id`s, `recent[~N]`, `--all`) **mutuamente exclusivos**;
+      dedupe por `Set`; validação **tudo-ou-nada** (id inexistente ou de outro
+      workspace ⇒ exit 2, **zero** chamadas e **zero** escrita de estado — a
+      recusa parcial sai do laço); e **ordem sempre da mais antiga para a mais
+      nova** (`time_created ASC`, desempate `id`), qualquer que seja o seletor.
+      - [x] **E4-S6a** — gramática do `--ingest` no `parseArgs` (consumo até
+        `--*`, `recent[~N]`, exclusividade, erros de token)
+      - [x] **E4-S6b** — resolução/validação em `src/ingest/targets.ts` +
+        `SessionScope.timeCreated` + comparador único; guarda sai do laço
+      - [x] **E4-S6c** — fechamento: docs (`src/cli.ts` header, `README`,
+        `src/README`, `ARCHITECTURE` §`ingest/`), typecheck, suite, zero marcadores
 
 ### E4-S7 — Lote de ingestão alinhado a turno
 > **Fonte:** [RFC-005 rev. 10](docs/rfc/005-episodios-no-rag-e-contexto-de-lote.md)
@@ -494,6 +511,31 @@ redescobertas no meio do loop.
 ## Histórico de revisão
 
 > Registro append-only das decisões de escopo. Não editar entradas antigas.
+
+- **2026-11-13 — E4-S6 fechada (S6a–S6c):** `--ingest` ganhou lista por espaço
+  e `recent[~N]` (`N` = TOTAL; `recent~0` é erro), seletores mutuamente
+  exclusivos, resolução **tudo-ou-nada** em `src/ingest/targets.ts` e ordem
+  sempre `time_created ASC` (desempate `id`) via `compareSessionsOldestFirst`.
+  A guarda por item e o contador `recusadas` saíram do laço; o ramo morto
+  "nenhum session_id informado" foi deletado. `coerceEpoch` é exportada e usada
+  nos DOIS caminhos (ids e listagem). Resultado medido:
+  - `npm test` **809 testes, 778 pass, 31 skip, 0 fail** (baseline 748/717/31;
+    delta `pass` = **+61**: 65 nomes de teste entraram e 4 saíram (renomeados),
+    líquido **+61**. Desses 65: **61 são novos** e **4 são migrados renomeados**
+    (`cli_ingest_multi_oldest_first`, `_mixed_aborts_all`, `_unknown_aborts_all`,
+    `_prefix_aborts_all`). Além deles, **4 migrações em lugar** mantêm o nome e
+    mudam a asserção (`parseArgs_ingest_single`/`_multi`/`_all` e
+    `cli_ingest_rejected_writes_no_state`). Skips não contam como pass.
+  - `bun run typecheck` limpo; `rg "TODO\(tracer-bullet\)" src/` vazio.
+  - Greps de conclusão: `listWorkspaceSessions`/`sessionBelongsToWorkspace`/
+    `recusadas`/`nenhum session_id informado` em `src/cli.ts` → 0;
+    `export function coerceEpoch` em `db.ts` → 1; `compareSessionsOldestFirst`
+    em exatamente 2 arquivos (`db.ts`, `targets.ts`); nenhum token descartado
+    em silêncio (`--ingest=<valor>` é erro explícito).
+  - `git diff` de `src/ingest/{batch,state,routine}.ts` e de `tests/e2e/` → vazio.
+  - Reviews adversariais: G1 no boundary (3 perfis) **+** review próprio da S6b
+    (3 perfis); G2 inline com os greps do critério de conclusão. Achados
+    resolvidos ou refutados no corpo dos commits `3638cf4` e `a44084d`.
 
 - **2026-11-04 — E9 fechada (S1–S5):** a instrução passou a citar só parâmetro
   executável e a 8ª tool; o bloco emite um `[ep=…]` por episódio (sem `+N`);

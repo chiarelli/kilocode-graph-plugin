@@ -8,17 +8,28 @@
  *   node src/cli.ts --workspace <repo-root> --mode auto [--source post-commit]
  *
  * Além da coleta, o CLI ingere sessões do Kilo sob demanda (dreno completo,
- * como o `session.idle`) — uma ou mais, ou todas as do workspace:
+ * como o `session.idle`). Os três seletores são **mutuamente exclusivos**
+ * (E4-S6) e a ingestão é sempre da **mais antiga para a mais nova**:
  *
- *   node src/cli.ts --workspace <repo-root> --ingest <session_id> [--ingest <id2> ...]
- *   node src/cli.ts --workspace <repo-root> --ingest --all
+ *   node src/cli.ts --workspace <root> --ingest <id> [<id> ...]   # lista por espaço
+ *   node src/cli.ts --workspace <root> --ingest recent[~N]        # N = TOTAL de sessões
+ *   node src/cli.ts --workspace <root> --ingest --all             # todas do workspace
  *
- * A ingestão manual é **confinada ao workspace**: a sessão só é ingerida quando
- * algum dos seus vínculos no `kilo.db` (`project.worktree`,
- * `session.directory`, worktrees secundárias) está **dentro** de `--workspace`
- * (`sessionBelongsToWorkspace`, fail-closed — sessão inexistente/banco ilegível
- * ⇒ recusa, exit 2). Sem isso, passar um `session_id` qualquer ingeriria memórias
- * de OUTRO workspace no grafo/memória deste (vazamento cruzado).
+ * `recent` ≡ `recent~1` (a mais nova); `recent~3` são as 3 mais recentes no
+ * total; `recent~N` acima do disponível faz clamp com aviso (stdout, exit 0) e
+ * `recent~0` é erro de parse. A ordem é `time_created ASC` (desempate `id`) em
+ * qualquer seletor — o argv não a altera, só a ordem dos erros.
+ *
+ * A resolução é **tudo-ou-nada** (`resolveIngestTargets`): qualquer id
+ * inexistente/de outro workspace, ou nenhum alvo, aborta com exit 2 antes de
+ * qualquer efeito — zero chamadas a `runIngest`, zero escrita de estado e
+ * nenhuma linha de sucesso/resumo. A ingestão manual é **confinada ao
+ * workspace**: a sessão só é ingerida quando algum dos seus vínculos no
+ * `kilo.db` (`project.worktree`, `session.directory`, worktrees secundárias)
+ * está **dentro** de `--workspace` (`scopeBelongsToWorkspace`, fail-closed —
+ * sessão inexistente/banco ilegível ⇒ recusa, exit 2). Sem isso, passar um
+ * `session_id` qualquer ingeriria memórias de OUTRO workspace no
+ * grafo/memória deste (vazamento cruzado).
  *
  * Resolve, a partir do `--workspace` explícito (§2): a config (§7, via
  * `graph-config.json` persistido + env + arquivo), o nome do workspace
@@ -52,9 +63,7 @@ import {
 import { collectCode, type CollectRuntime } from "./hooks/collect.ts";
 import {
   createBackendProvider,
-  listWorkspaceSessions,
   resolveRuntimeDbPath,
-  sessionBelongsToWorkspace,
   type DbPathSource,
   type SqliteBackend,
 } from "./ingest/db.ts";
@@ -64,6 +73,7 @@ import {
   type IngestRuntime,
 } from "./ingest/routine.ts";
 import { INGEST_STATE_REL_PATH } from "./ingest/state.ts";
+import { resolveIngestTargets, type IngestSelection } from "./ingest/targets.ts";
 import { createGitPort, type GitPort } from "./index/git.ts";
 import { LOCK_REL_PATH } from "./index/lock.ts";
 import { debug, log, logFatal } from "./logger.ts";
@@ -81,26 +91,43 @@ export interface CliArgs {
   /** Origem do disparo (observabilidade §S6c; ex.: `boot`, `post-commit`). */
   source?: string;
   /**
-   * Sessões do Kilo a ingerir (dreno completo). `--ingest <id>` é repetível
-   * (acumula); `--ingest --all` ingere TODAS as do workspace (da mais antiga
-   * para a mais nova), ignorando ids avulsos. Quando presente, o CLI ingere
-   * SÓ sessões e pula a coleta de código — nunca os dois no mesmo run.
+   * Sessões do Kilo a ingerir (dreno completo). A seleção é **um** dos três
+   * seletores mutuamente exclusivos (E4-S6, união discriminada em
+   * `ingest/targets.ts`): lista de ids, `recent[~N]` (`N` = TOTAL) ou `--all`.
+   * Quando presente, o CLI ingere SÓ sessões e pula a coleta de código — nunca
+   * os dois no mesmo run.
    */
-  ingest?: { ids: string[]; all: boolean };
+  ingest?: IngestSelection;
+}
+
+/**
+ * Mensagem de erro de `recent[~N]` inválido (token exato, §2/§1).
+ */
+function recentInvalid(tok: string): { error: string } {
+  return {
+    error: `recent~N inválido: ${tok} (use recent ou recent~<n>, com n ≥ 1)`,
+  };
 }
 
 /**
  * Faz o parse de `--workspace <dir>`, `--mode <auto|full|incremental>`,
- * `--source <name>`, `--ingest <session_id>` (repetível) e `--all` (só vale
- * com `--ingest`). Devolve `{ error }` em falta/valor inválido — o `main`
- * converte em exit code (nunca lança).
+ * `--source <name>` e `--ingest` (lista por espaço, `recent[~N]` ou `--all`).
+ * Devolve `{ error }` em falta/valor inválido — o `main` converte em exit code
+ * (nunca lança).
+ *
+ * Gramática (§1) e precedência (§6): erros detectados **durante** o laço
+ * (token branco, `recent[~N]` inválido, forma `--ingest=`, `--ingest` sem
+ * valor, `recent`/`--all` duplicados) **vencem** o `--workspace`; os erros de
+ * **fim de parse** (`!workspace`, exclusividade, `--all` sem `--ingest`) o
+ * perdem.
  */
 export function parseArgs(argv: string[]): CliArgs | { error: string } {
   let workspace = "";
   let mode: CliMode = "auto";
   let source: string | undefined;
-  const ingestIds: string[] = [];
-  let ingestAll = false;
+  const ids: string[] = [];
+  let allCount = 0;
+  let recentCount: number | null = null;
   // `--all` rastreia se houve `--ingest` em qualquer posição: `--all` sozinho
   // (sem `--ingest`) é erro de uso.
   let sawIngest = false;
@@ -115,7 +142,7 @@ export function parseArgs(argv: string[]): CliArgs | { error: string } {
     return v;
   };
   for (let i = 0; i < argv.length; i += 1) {
-    const a = argv[i];
+    const a = argv[i] ?? "";
     if (a === "--workspace") {
       const v = valueOf("--workspace", i);
       if (typeof v !== "string") return v;
@@ -134,35 +161,86 @@ export function parseArgs(argv: string[]): CliArgs | { error: string } {
       if (typeof v !== "string") return v;
       source = v;
       i += 1;
+    } else if (a.startsWith("--ingest=")) {
+      // A forma com `=` é ERRO explícito (§1): hoje cairia no ramo de flag
+      // desconhecida e seria descartada em silêncio (a classe "sucesso falso").
+      return {
+        error: "--ingest não aceita a forma --ingest=<valor>; use --ingest <valor>",
+      };
     } else if (a === "--ingest") {
       sawIngest = true;
-      // `--ingest --all`: o `--all` ocupa a posição do valor (é flag, não id).
-      // `--ingest <id>` (repetível): acumula.
-      const next = argv[i + 1];
-      if (next === "--all") {
-        ingestAll = true;
-        i += 1;
-      } else {
-        const v = valueOf("--ingest", i);
-        if (typeof v !== "string") return v;
-        if (!v.trim()) return { error: "--ingest exige um session_id" };
-        ingestIds.push(v);
-        i += 1;
+      let j = i + 1;
+      // (1) Atalho `--ingest --all` (contrato atual preservado). O `--all`
+      // ocupa a posição do valor; contado também aqui (duplicar é erro, §5).
+      if (argv[j] === "--all") {
+        allCount += 1;
+        if (allCount > 1) return { error: "--ingest aceita apenas um --all" };
+        j += 1;
+        // `--all` encerra a lista: token solto depois dele cai em silêncio se
+        // não for erro (§1).
+        const afterAll = argv[j];
+        if (afterAll !== undefined && !afterAll.startsWith("--")) {
+          return { error: `token inesperado após --all: ${afterAll}` };
+        }
+        i = j - 1;
+        continue;
       }
+      // (2) Lista de ids/`recent[~N]` até o próximo `--*`.
+      let consumed = 0;
+      while (j < argv.length && !(argv[j] ?? "").startsWith("--")) {
+        const tok = argv[j] ?? "";
+        if (tok.trim() === "") return { error: "session_id vazio" };
+        const m = /^recent(?:~(\d+))?$/.exec(tok);
+        if (m !== null) {
+          if (recentCount !== null) {
+            return { error: "--ingest aceita apenas um recent[~N] por execução" };
+          }
+          recentCount = m[1] === undefined ? 1 : Number(m[1]);
+          if (!Number.isSafeInteger(recentCount) || recentCount < 1) {
+            return recentInvalid(tok);
+          }
+        } else if (tok.startsWith("recent")) {
+          // `recent`-like inválido tem precedência sobre a busca por id (§1/§9):
+          // um erro de digitação não pode virar "sessão não existe".
+          return recentInvalid(tok);
+        } else {
+          ids.push(tok);
+        }
+        j += 1;
+        consumed += 1;
+      }
+      if (consumed === 0) {
+        return { error: "--ingest exige ao menos um session_id, recent[~N] ou --all" };
+      }
+      i = j - 1;
     } else if (a === "--all") {
-      ingestAll = true;
+      allCount += 1;
+      if (allCount > 1) return { error: "--ingest aceita apenas um --all" };
     }
     // Flags desconhecidas são ignoradas (o script do hook pode repassar "$@").
   }
   if (!workspace) return { error: "--workspace é obrigatório" };
-  if (ingestAll && !sawIngest) {
+  if (allCount >= 1 && !sawIngest) {
     return { error: "--all exige --ingest (--ingest --all)" };
   }
+  const present =
+    (ids.length > 0 ? 1 : 0) + (recentCount !== null ? 1 : 0) + (allCount >= 1 ? 1 : 0);
+  if (present > 1) {
+    return {
+      error:
+        "--ingest aceita apenas um seletor: session_id(s), recent[~N] ou --all " +
+        "(mutuamente exclusivos)",
+    };
+  }
   const base = { workspace, mode, ...(source ? { source } : {}) };
-  const ingest =
-    ingestIds.length > 0 || ingestAll
-      ? { ids: ingestIds, all: ingestAll }
-      : undefined;
+  const ingest: IngestSelection | undefined =
+    allCount >= 1
+      ? { kind: "all" }
+      : recentCount !== null
+        ? { kind: "recent", count: recentCount }
+        : ids.length > 0
+          ? { kind: "ids", ids }
+          : undefined;
   return ingest ? { ...base, ingest } : base;
 }
 
@@ -264,18 +342,23 @@ export async function runCli(args: CliArgs, deps: CliDeps = {}): Promise<number>
 }
 
 /**
- * Ingere sessões do Kilo (dreno completo, como o `session.idle`) a partir dos
- * `session_id`s — ou TODAS as do workspace (`--ingest --all`, da mais antiga
- * para a mais nova). **Confinada ao workspace**: cada sessão só é ingerida
- * quando algum vínculo dela no `kilo.db` está dentro de `dir`; as recusadas
- * (outro workspace/inexistente) são **puladas com log** (não abortam o lote).
- * Exit codes: `0` = concluído (mesmo que todas recusadas/sem pendências),
- * `1` = banco indisponível, `2` = uso inválido (`--all` sem lista — pego no
- * parse — ou nenhuma sessão elegível).
+ * Ingere sessões do Kilo (dreno completo, como o `session.idle`) a partir da
+ * seleção do `--ingest` — lista de ids, `recent[~N]` ou todas as do workspace
+ * (`--all`) — **sempre da mais antiga para a mais nova**.
+ *
+ * **Confinada ao workspace e tudo-ou-nada** (E4-S6 §6): a fase de resolução
+ * (`resolveIngestTargets`) valida TODOS os alvos antes de qualquer efeito;
+ * qualquer id inexistente/de outro workspace ou nenhum alvo ⇒ exit 2 com
+ * **zero** chamadas a `runIngest`, **nenhuma** linha de sucesso/resumo e o
+ * estado `.kilo/graph-ingest.json` intocado. A resolução roda dentro do `try`
+ * para que `provider.close()` sempre execute (§8).
+ *
+ * Exit codes: `0` = concluído, `1` = banco indisponível, `2` = uso inválido
+ * (parse) ou seleção rejeitada pela resolução.
  */
 async function runIngestSessions(
   dir: string,
-  ingest: { ids: string[]; all: boolean },
+  ingest: IngestSelection,
   opts: {
     config: ReturnType<typeof loadConfig>;
     client: MemtierClient;
@@ -284,10 +367,23 @@ async function runIngestSessions(
 ): Promise<number> {
   const { config, client, deps } = opts;
   const dbPath: DbPathSource = deps.dbPath ?? resolveRuntimeDbPath();
-  // Backend injetado (teste) tem precedência; senão abre o `kilo.db` real pela
+  // Backend injetado (teste) tem precedência — e delega `close` ao injetado,
+  // tornando o ciclo de vida observável (§8). Senão abre o `kilo.db` real pela
   // regra do runtime (lazy via provedor — falha de abertura não é cacheada).
-  const provider = deps.ingestBackend
-    ? { get: async () => deps.ingestBackend!, close: () => {} }
+  const injected = deps.ingestBackend;
+  const provider = injected
+    ? {
+        get: async () => injected,
+        // Delega o `close` ao backend injetado (§8) sem deixar um `close` que
+        // lança mascarar o exit code do abort (o provedor real já engole).
+        close: () => {
+          try {
+            injected.close();
+          } catch {
+            // Fechar nunca derruba o CLI.
+          }
+        },
+      }
     : createBackendProvider(dbPath, {
         onError: (err) => logFatal("ingest cli open db", err),
       });
@@ -299,19 +395,24 @@ async function runIngestSessions(
     return 1;
   }
   try {
-    // Alvos: `--all` ⇒ TODAS as do workspace (ordenadas); senão os ids
-    // avulsos (na ordem dada, duplicatas removidas).
-    const targetIds = ingest.all
-      ? listWorkspaceSessions(backend, dir).map((s) => s.id)
-      : [...new Set(ingest.ids)];
-    if (targetIds.length === 0) {
-      const msg = ingest.all
-        ? `ingest cli: nenhuma sessão do workspace ${dir} para ingerir`
-        : "ingest cli: nenhum session_id informado";
-      log(msg);
-      reportError(msg);
+    // Fase de resolução (tudo-ou-nada): valida TODOS os alvos antes de agir.
+    // Dentro do `try` para o `finally { provider.close() }` rodar no abort.
+    const resolved = resolveIngestTargets(backend, dir, ingest);
+    if (!resolved.ok) {
+      // §7: um `log` + um `reportError` por erro agregado; nada no stdout,
+      // nenhuma linha de sucesso/resumo.
+      for (const msg of resolved.errors) {
+        log(msg);
+        reportError(msg);
+      }
       return 2;
     }
+    // Clamp de `recent` (§14): aviso no stdout + arquivo, nunca stderr, exit 0.
+    for (const note of resolved.notes) {
+      log(note);
+      reportLine(stripGraphPrefix(note));
+    }
+    const targetIds = resolved.targets.map((s) => s.id);
 
     const runFn = deps.runIngestFn ?? runIngest;
     const rt: IngestRuntime = {
@@ -326,25 +427,14 @@ async function runIngestSessions(
       lock: new Set<string>(),
     };
     let drained = 0;
-    let refused = 0;
     let totalSent = 0;
     let totalRows = 0;
     let lastJob: string | undefined;
     // `drainAll = true`: o turno ABERTO também sai — igual ao `session.idle`.
     // A rotina nunca lança (falha vira log) e devolve as passadas (para o
-    // resumo no console).
+    // resumo no console). Sem recusa por item: a validação já foi toda feita
+    // acima (resolução tudo-ou-nada), antes de qualquer efeito.
     for (const sessionId of targetIds) {
-      // Guarda de workspace (fail-closed): sessão de OUTRO workspace — ou
-      // inexistente — NUNCA entra no grafo/memória deste. No modo lote a
-      // recusa pula a sessão (não aborta as demais).
-      if (!sessionBelongsToWorkspace(backend, sessionId, dir)) {
-        const msg =
-          `ingest cli: sessão ${sessionId} não pertence ao workspace ${dir}; pulada`;
-        log(msg);
-        reportError(msg);
-        refused += 1;
-        continue;
-      }
       const outcomes: IngestOutcome[] = await runFn(rt, backend, sessionId, true);
       drained += 1;
       totalSent += outcomes.filter((o) => o.sent).length;
@@ -361,8 +451,8 @@ async function runIngestSessions(
       reportLine(stripGraphPrefix(line));
     }
     const summary =
-      `ingest cli: concluído (sessões=${drained} recusadas=${refused} ` +
-      `lotes_enviados=${totalSent} rows=${totalRows}` +
+      `ingest cli: concluído (seleção=${selectionLabel(ingest, targetIds.length)} ` +
+      `sessões=${drained} lotes_enviados=${totalSent} rows=${totalRows}` +
       (lastJob ? ` job_id=${lastJob}` : "") +
       `)`;
     log(summary);
@@ -371,6 +461,20 @@ async function runIngestSessions(
   } finally {
     provider.close();
   }
+}
+
+/**
+ * Rótulo canônico da seleção no resumo (§14): `ids=<n>` | `recent` (para
+ * `count === 1`, qualquer grafia) | `recent~<N>` | `all`. O `n` é a contagem
+ * RESOLVIDA (já dedupeada), para que `seleção=ids=<n>` não contradiga
+ * `sessões=<n>` quando o argv repete um id.
+ */
+function selectionLabel(ingest: IngestSelection, targetCount: number): string {
+  if (ingest.kind === "all") return "all";
+  if (ingest.kind === "recent") {
+    return ingest.count === 1 ? "recent" : `recent~${ingest.count}`;
+  }
+  return `ids=${targetCount}`;
 }
 
 /**

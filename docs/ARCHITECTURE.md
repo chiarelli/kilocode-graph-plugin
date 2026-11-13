@@ -478,6 +478,31 @@ episódio. `session.idle` e o CLI **afirmam** que o turno acabou; o timer
 - **Trava por sessão**: eventos repetidos (o `message.updated` dispara 2–3× por
   mensagem) não avançam o cursor duas vezes.
 
+**Seleção manual e fase de resolução (E4-S6).** O CLI de ingestão
+(`--ingest`) não chama a rotina direto com os argumentos do operador. Entre o
+parse e a rotina existe uma **fase de resolução** própria (`ingest/targets.ts`),
+que transforma a seleção numa lista **ordenada** de sessões elegíveis do
+workspace, ou num conjunto completo de erros:
+
+- seletores **mutuamente exclusivos** — `ids`, `recent[~N]` (`N` = TOTAL) e
+  `--all` — representados como **união discriminada** (`IngestSelection`), de
+  modo que `ids + all` é inexpressável;
+- dedupe por `Set` **antes** da validação; erros agregados na ordem do argv;
+- **tudo-ou-nada**: qualquer id inexistente/de outro workspace, ou nenhum alvo,
+  aborta (exit 2) antes de qualquer efeito — nenhuma chamada a `runIngest`,
+  nenhuma escrita de `.kilo/graph-ingest.json`, nenhuma linha de sucesso;
+- **ordem única** `time_created ASC` (desempate `id`) via
+  `compareSessionsOldestFirst`, compartilhado com a listagem — o argv não altera
+  a ordem de ingestão (só a ordem dos erros);
+- a resolução **nunca** lê nem escreve o estado: estado corrompido continua
+  sendo assunto exclusivo de `runIngest`/`ingestOnce`.
+
+A janela `recent` é `slice(-count)` sobre a listagem já ascendente (as `count`
+mais novas), com **clamp** como aviso no stdout quando `N` excede o disponível.
+O pertencimento é decidido por `scopeBelongsToWorkspace` (mesmo `resolve` +
+`isPathInside` da guarda histórica), e o `LIKE` SQL da listagem é apenas
+pré-filtro conservador.
+
 ## 4. Fluxo de um turno
 
 ```

@@ -16,6 +16,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -129,8 +130,8 @@ test("parseArgs_ingest_single: --ingest lê um session_id", () => {
   const p = parseArgs(["--workspace", "/w", "--ingest", "ses_abc123"]);
   assert.ok(!("error" in p));
   assert.deepEqual((p as { ingest?: unknown }).ingest, {
+    kind: "ids",
     ids: ["ses_abc123"],
-    all: false,
   });
 });
 
@@ -145,22 +146,239 @@ test("parseArgs_ingest_multi: --ingest repetido acumula ids", () => {
   ]);
   assert.ok(!("error" in p));
   assert.deepEqual((p as { ingest?: unknown }).ingest, {
+    kind: "ids",
     ids: ["ses_a", "ses_b"],
-    all: false,
   });
 });
 
 test("parseArgs_ingest_all: --ingest --all marca lote total", () => {
   const p = parseArgs(["--workspace", "/w", "--ingest", "--all"]);
   assert.ok(!("error" in p));
-  assert.deepEqual((p as { ingest?: unknown }).ingest, {
-    ids: [],
-    all: true,
-  });
-  // Ordem inversa também vale.
+  assert.deepEqual((p as { ingest?: unknown }).ingest, { kind: "all" });
+  // `--all` duplicado é erro (§5) — o segundo caso do teste antigo migra.
   const q = parseArgs(["--workspace", "/w", "--all", "--ingest", "--all"]);
-  assert.ok(!("error" in q));
-  assert.equal((q as { ingest?: { all: boolean } }).ingest?.all, true);
+  assert.ok("error" in q);
+  assert.match((q as { error: string }).error, /apenas um --all/);
+});
+
+test("parseArgs_ingest_list: --ingest consome todos os tokens até o próximo --*", () => {
+  const p = parseArgs(["--workspace", "/w", "--ingest", "a", "b", "c"]);
+  assert.ok(!("error" in p));
+  assert.deepEqual((p as { ingest?: unknown }).ingest, {
+    kind: "ids",
+    ids: ["a", "b", "c"],
+  });
+});
+
+test("parseArgs_ingest_list_stops_at_flag: lista para no próximo --*", () => {
+  const p = parseArgs([
+    "--workspace",
+    "/w",
+    "--ingest",
+    "a",
+    "b",
+    "--mode",
+    "full",
+  ]);
+  assert.ok(!("error" in p));
+  assert.deepEqual((p as { ingest?: unknown }).ingest, {
+    kind: "ids",
+    ids: ["a", "b"],
+  });
+  assert.equal((p as { mode: string }).mode, "full");
+});
+
+test("parseArgs_ingest_list_repeated: flag repetida acumula a lista", () => {
+  const p = parseArgs([
+    "--workspace",
+    "/w",
+    "--ingest",
+    "a",
+    "b",
+    "--ingest",
+    "c",
+  ]);
+  assert.ok(!("error" in p));
+  assert.deepEqual((p as { ingest?: unknown }).ingest, {
+    kind: "ids",
+    ids: ["a", "b", "c"],
+  });
+});
+
+test("parseArgs_ingest_recent: recent e recent~N (N = TOTAL de sessões)", () => {
+  const cases: Array<[string, number]> = [
+    ["recent", 1],
+    ["recent~1", 1],
+    ["recent~3", 3],
+    ["recent~01", 1],
+    ["recent~007", 7],
+  ];
+  for (const [tok, count] of cases) {
+    const p = parseArgs(["--workspace", "/w", "--ingest", tok]);
+    assert.ok(!("error" in p), tok);
+    assert.deepEqual((p as { ingest?: unknown }).ingest, {
+      kind: "recent",
+      count,
+    });
+  }
+});
+
+test("parseArgs_ingest_recent_zero_invalid: recent~0 é erro (n ≥ 1)", () => {
+  const p = parseArgs(["--workspace", "/w", "--ingest", "recent~0"]);
+  assert.ok("error" in p);
+  assert.match((p as { error: string }).error, /recent~N inválido/);
+});
+
+test("parseArgs_ingest_recent_invalid: formas recent~ inválidas são erro", () => {
+  for (const tok of [
+    "recent~",
+    "recent~abc",
+    "recent~-1",
+    "recent~3x",
+    "recent~99999999999999999999",
+  ]) {
+    const p = parseArgs(["--workspace", "/w", "--ingest", tok]);
+    assert.ok("error" in p, tok);
+    assert.match((p as { error: string }).error, /recent~N inválido/, tok);
+  }
+});
+
+test("parseArgs_ingest_recent_twice: dois recent[~N] ⇒ erro", () => {
+  for (const args of [
+    ["--ingest", "recent~2", "recent~3"],
+    ["--ingest", "recent", "recent"],
+  ]) {
+    const p = parseArgs(["--workspace", "/w", ...args]);
+    assert.ok("error" in p, args.join(" "));
+    assert.match(
+      (p as { error: string }).error,
+      /apenas um recent\[~N\]/,
+      args.join(" "),
+    );
+  }
+});
+
+test("parseArgs_ingest_all_twice: --all duplicado ⇒ erro", () => {
+  for (const args of [
+    ["--ingest", "--all", "--all"],
+    ["--all", "--ingest", "--all"],
+  ]) {
+    const p = parseArgs(["--workspace", "/w", ...args]);
+    assert.ok("error" in p, args.join(" "));
+    assert.match((p as { error: string }).error, /apenas um --all/);
+  }
+});
+
+test("parseArgs_ingest_exclusive: combinações de seletores ⇒ erro", () => {
+  const cases = [
+    ["--ingest", "ses_a", "--ingest", "recent"],
+    ["--ingest", "ses_a", "--ingest", "--all"],
+    ["--ingest", "recent", "--ingest", "--all"],
+    ["--ingest", "ses_a", "recent", "--all"],
+  ];
+  for (const args of cases) {
+    const p = parseArgs(["--workspace", "/w", ...args]);
+    assert.ok("error" in p, args.join(" "));
+    assert.match((p as { error: string }).error, /apenas um seletor/);
+  }
+});
+
+test("parseArgs_ingest_cross_flag_accumulation: --ingest a --ingest recent ⇒ erro", () => {
+  const p = parseArgs([
+    "--workspace",
+    "/w",
+    "--ingest",
+    "a",
+    "--ingest",
+    "recent",
+  ]);
+  assert.ok("error" in p);
+  assert.match((p as { error: string }).error, /apenas um seletor/);
+});
+
+test("parseArgs_ingest_equals_form: --ingest=<valor> é erro explícito", () => {
+  for (const args of [
+    ["--ingest=ses_a"],
+    ["--workspace", "/w", "--ingest=ses_a"],
+    ["--workspace", "/w", "--mode", "auto", "--ingest=ses_a"],
+  ]) {
+    const p = parseArgs(args);
+    assert.ok("error" in p, args.join(" "));
+    assert.match(
+      (p as { error: string }).error,
+      /não aceita a forma --ingest=/,
+      args.join(" "),
+    );
+  }
+});
+
+test("parseArgs_ingest_prefix_collision: recent-like inválido precede a busca por id", () => {
+  for (const tok of ["recently", "recent_x"]) {
+    const p = parseArgs(["--workspace", "/w", "--ingest", tok]);
+    assert.ok("error" in p, tok);
+    assert.match((p as { error: string }).error, /recent~N inválido/, tok);
+  }
+});
+
+test("parseArgs_ingest_all_with_trailing_id: token após --all ⇒ erro", () => {
+  const p = parseArgs(["--workspace", "/w", "--ingest", "--all", "ses_x"]);
+  assert.ok("error" in p);
+  assert.match((p as { error: string }).error, /token inesperado após --all: ses_x/);
+});
+
+test("parseArgs_ingest_blank_in_window: token branco na janela ⇒ erro", () => {
+  const p = parseArgs(["--workspace", "/w", "--ingest", "a", "  "]);
+  assert.ok("error" in p);
+  assert.match((p as { error: string }).error, /session_id vazio/);
+});
+
+test("parseArgs_ingest_blank_outside_ignored: token branco fora da janela ⇒ ignorado", () => {
+  const p = parseArgs(["--workspace", "/w", "  ", "--mode", "auto"]);
+  assert.ok(!("error" in p));
+  assert.equal((p as { workspace: string }).workspace, "/w");
+});
+
+test("parseArgs_ingest_lone_dashdash: -- encerra a janela; resto é ignorado", () => {
+  const p = parseArgs(["--workspace", "/w", "--ingest", "a", "--", "b"]);
+  assert.ok(!("error" in p));
+  assert.deepEqual((p as { ingest?: unknown }).ingest, {
+    kind: "ids",
+    ids: ["a"],
+  });
+});
+
+test("parseArgs_ingest_single_dash_is_id: -a é id dentro da janela", () => {
+  const p = parseArgs(["--workspace", "/w", "--ingest", "-a"]);
+  assert.ok(!("error" in p));
+  assert.deepEqual((p as { ingest?: unknown }).ingest, {
+    kind: "ids",
+    ids: ["-a"],
+  });
+});
+
+test("parseArgs_ingest_workspace_error_wins: erro de fim de parse perde para !workspace", () => {
+  // `--ingest a --all` ⇒ exclusividade é erro de FIM de parse.
+  const p = parseArgs(["--ingest", "a", "--all"]);
+  assert.ok("error" in p);
+  assert.match((p as { error: string }).error, /--workspace é obrigatório/);
+});
+
+test("parseArgs_ingest_inline_error_beats_workspace: erro inline vence !workspace", () => {
+  const cases = [
+    ["--ingest", ""],
+    ["--ingest", "recent~0"],
+    ["--ingest", "recent", "recent"],
+    ["--all", "--all", "--ingest", "a"],
+  ];
+  for (const args of cases) {
+    const p = parseArgs(args);
+    assert.ok("error" in p, args.join(" "));
+    assert.doesNotMatch(
+      (p as { error: string }).error,
+      /--workspace é obrigatório/,
+      args.join(" "),
+    );
+  }
 });
 
 test("parseArgs_ingest_all_needs_ingest: --all sozinho ⇒ erro", () => {
@@ -735,7 +953,7 @@ test("cli_ingest_repassa_turn_max_age: o `--ingest` leva a idade do turno ao run
     return base(rt, ...rest);
   }) as never;
   const code = await runCli(
-    { workspace: ws, mode: "auto", ingest: { ids: ["ses_a"], all: false } },
+    { workspace: ws, mode: "auto", ingest: { kind: "ids", ids: ["ses_a"] } },
     deps,
   );
   assert.equal(code, 0);
@@ -758,7 +976,7 @@ test("cli_ingest_repassa_batch_size: o `--ingest` leva o teto configurado ao run
     return base(rt, ...rest);
   }) as never;
   const code = await runCli(
-    { workspace: ws, mode: "auto", ingest: { ids: ["ses_a"], all: false } },
+    { workspace: ws, mode: "auto", ingest: { kind: "ids", ids: ["ses_a"] } },
     deps,
   );
   assert.equal(code, 0);
@@ -775,14 +993,14 @@ test("cli_ingest_same_workspace: sessão do workspace ⇒ drena (exit 0)", async
   // O backend fake espelha o vínculo real: a sessão pertence a ESTE `ws`.
   const { calls, deps } = ingestDeps({}, { project_id: "proj-ws", directory: ws, worktree: ws });
   const code = await runCli(
-    { workspace: ws, mode: "auto", ingest: { ids: ["ses_a"], all: false } },
+    { workspace: ws, mode: "auto", ingest: { kind: "ids", ids: ["ses_a"] } },
     deps,
   );
   assert.equal(code, 0);
   assert.deepEqual(calls, [{ sessionId: "ses_a", drainAll: true }]);
 });
 
-test("cli_ingest_multi: vários ids ⇒ drena todos em ordem (exit 0)", async () => {
+test("cli_ingest_multi_oldest_first: argv [a(ts2), b(ts1)] ⇒ chamadas [b, a]", async () => {
   const ws = tmpDir("graph-ingest-cli-");
   mkdirSync(join(ws, ".kilo"), { recursive: true });
   writeFileSync(
@@ -796,15 +1014,67 @@ test("cli_ingest_multi: vários ids ⇒ drena todos em ordem (exit 0)", async ()
     ]),
   });
   const code = await runCli(
-    { workspace: ws, mode: "auto", ingest: { ids: ["ses_a", "ses_b", "ses_a"], all: false } },
+    { workspace: ws, mode: "auto", ingest: { kind: "ids", ids: ["ses_a", "ses_b"] } },
     deps,
   );
   assert.equal(code, 0);
-  // Ordem dada, duplicata removida.
-  assert.deepEqual(calls.map((c) => c.sessionId), ["ses_a", "ses_b"]);
+  assert.deepEqual(calls.map((c) => c.sessionId), ["ses_b", "ses_a"]);
 });
 
-test("cli_ingest_mixed: lote com alheia ⇒ pula a alheia, drena a própria (exit 0)", async () => {
+test("cli_ingest_multi_dedup_call_level: argv [a, b, a] ⇒ exatamente 2 chamadas", async () => {
+  const ws = tmpDir("graph-ingest-cli-");
+  mkdirSync(join(ws, ".kilo"), { recursive: true });
+  writeFileSync(
+    join(ws, CONFIG_STATE_REL_PATH),
+    JSON.stringify({ ingest: { enabled: true } }),
+  );
+  // `ses_a` é a MAIS NOVA: a ordem cronológica é [b, a], diferente da ordem do
+  // argv [a, b] — sem isso a asserção de ordem seria vácuo para o dedupe.
+  const { calls, deps } = ingestDeps({
+    ingestBackend: sessionsBackend([
+      { id: "ses_a", project_id: "p", directory: ws, worktree: ws, time_created: 2 },
+      { id: "ses_b", project_id: "p", directory: ws, worktree: ws, time_created: 1 },
+    ]),
+  });
+  const code = await runCli(
+    {
+      workspace: ws,
+      mode: "auto",
+      ingest: { kind: "ids", ids: ["ses_a", "ses_b", "ses_a"] },
+    },
+    deps,
+  );
+  assert.equal(code, 0);
+  assert.deepEqual(calls.map((c) => c.sessionId), ["ses_b", "ses_a"], "exatamente 2 chamadas");
+});
+
+test("cli_ingest_three_ids_chronological: 3 ids fora de ordem ⇒ sequência cronológica", async () => {
+  const ws = tmpDir("graph-ingest-cli-");
+  mkdirSync(join(ws, ".kilo"), { recursive: true });
+  writeFileSync(
+    join(ws, CONFIG_STATE_REL_PATH),
+    JSON.stringify({ ingest: { enabled: true } }),
+  );
+  const { calls, deps } = ingestDeps({
+    ingestBackend: sessionsBackend([
+      { id: "ses_new", project_id: "p", directory: ws, worktree: ws, time_created: 300 },
+      { id: "ses_old", project_id: "p", directory: ws, worktree: ws, time_created: 100 },
+      { id: "ses_mid", project_id: "p", directory: ws, worktree: ws, time_created: 200 },
+    ]),
+  });
+  const code = await runCli(
+    {
+      workspace: ws,
+      mode: "auto",
+      ingest: { kind: "ids", ids: ["ses_new", "ses_old", "ses_mid"] },
+    },
+    deps,
+  );
+  assert.equal(code, 0);
+  assert.deepEqual(calls.map((c) => c.sessionId), ["ses_old", "ses_mid", "ses_new"]);
+});
+
+test("cli_ingest_mixed_aborts_all: [própria, alheia] ⇒ exit 2, zero chamadas", async () => {
   const ws = tmpDir("graph-ingest-cli-");
   mkdirSync(join(ws, ".kilo"), { recursive: true });
   writeFileSync(
@@ -823,12 +1093,54 @@ test("cli_ingest_mixed: lote com alheia ⇒ pula a alheia, drena a própria (exi
       },
     ]),
   });
-  const code = await runCli(
-    { workspace: ws, mode: "auto", ingest: { ids: ["ses_a", "ses_x"], all: false } },
-    deps,
+  const cap = captureConsole();
+  try {
+    const code = await runCli(
+      { workspace: ws, mode: "auto", ingest: { kind: "ids", ids: ["ses_a", "ses_x"] } },
+      deps,
+    );
+    assert.equal(code, 2, "tudo-ou-nada: nada é drenado");
+    assert.equal(calls.length, 0);
+    assert.equal(cap.out(), "", "abort não escreve nada no stdout (§7)");
+    assert.match(cap.err(), /ses_x não pertence ao workspace/);
+    assert.doesNotMatch(cap.err(), /drenada|concluído/, "nenhuma linha de sucesso/resumo");
+  } finally {
+    cap.restore();
+  }
+});
+
+test("cli_ingest_mixed_aborts_all_invalid_first: [alheia, própria] ⇒ exit 2, zero chamadas", async () => {
+  const ws = tmpDir("graph-ingest-cli-");
+  mkdirSync(join(ws, ".kilo"), { recursive: true });
+  writeFileSync(
+    join(ws, CONFIG_STATE_REL_PATH),
+    JSON.stringify({ ingest: { enabled: true } }),
   );
-  assert.equal(code, 0, "recusa parcial não aborta o lote");
-  assert.deepEqual(calls.map((c) => c.sessionId), ["ses_a"]);
+  const { calls, deps } = ingestDeps({
+    ingestBackend: sessionsBackend([
+      { id: "ses_a", project_id: "p", directory: ws, worktree: ws, time_created: 1 },
+      {
+        id: "ses_x",
+        project_id: "proj-other",
+        directory: "/other/repo",
+        worktree: "/other/repo",
+        time_created: 2,
+      },
+    ]),
+  });
+  const cap = captureConsole();
+  try {
+    const code = await runCli(
+      { workspace: ws, mode: "auto", ingest: { kind: "ids", ids: ["ses_x", "ses_a"] } },
+      deps,
+    );
+    assert.equal(code, 2, "inválido PRIMEIRO também aborta antes de agir");
+    assert.equal(calls.length, 0);
+    assert.equal(cap.out(), "", "nada no stdout");
+    assert.match(cap.err(), /ses_x não pertence/);
+  } finally {
+    cap.restore();
+  }
 });
 
 test("cli_ingest_all: --all drena da mais antiga para a mais nova", async () => {
@@ -853,7 +1165,7 @@ test("cli_ingest_all: --all drena da mais antiga para a mais nova", async () => 
     ]),
   });
   const code = await runCli(
-    { workspace: ws, mode: "auto", ingest: { ids: [], all: true } },
+    { workspace: ws, mode: "auto", ingest: { kind: "all" } },
     deps,
   );
   assert.equal(code, 0);
@@ -872,15 +1184,22 @@ test("cli_ingest_all_empty: --all sem sessões no workspace ⇒ exit 2", async (
     JSON.stringify({ ingest: { enabled: true } }),
   );
   const { calls, deps } = ingestDeps({ ingestBackend: sessionsBackend([]) });
-  const code = await runCli(
-    { workspace: ws, mode: "auto", ingest: { ids: [], all: true } },
-    deps,
-  );
-  assert.equal(code, 2);
-  assert.equal(calls.length, 0);
+  const cap = captureConsole();
+  try {
+    const code = await runCli(
+      { workspace: ws, mode: "auto", ingest: { kind: "all" } },
+      deps,
+    );
+    assert.equal(code, 2);
+    assert.equal(calls.length, 0);
+    assert.equal(cap.out(), "", "nada no stdout");
+    assert.match(cap.err(), /nenhuma sessão do workspace/);
+  } finally {
+    cap.restore();
+  }
 });
 
-test("cli_ingest_unknown: sessão inexistente sozinha ⇒ pulada, exit 0", async () => {
+test("cli_ingest_unknown_aborts_all: sessão inexistente ⇒ exit 2, zero chamadas", async () => {
   const ws = tmpDir("graph-ingest-cli-");
   mkdirSync(join(ws, ".kilo"), { recursive: true });
   writeFileSync(
@@ -890,15 +1209,23 @@ test("cli_ingest_unknown: sessão inexistente sozinha ⇒ pulada, exit 0", async
   const { calls, deps } = ingestDeps({
     ingestBackend: fakeBackend(() => []),
   });
-  const code = await runCli(
-    { workspace: ws, mode: "auto", ingest: { ids: ["ses_nope"], all: false } },
-    deps,
-  );
-  assert.equal(code, 0, "lote só com recusadas conclui sem ingerir");
-  assert.equal(calls.length, 0);
+  const cap = captureConsole();
+  try {
+    const code = await runCli(
+      { workspace: ws, mode: "auto", ingest: { kind: "ids", ids: ["ses_nope"] } },
+      deps,
+    );
+    assert.equal(code, 2, "id inexistente aborta o lote inteiro");
+    assert.equal(calls.length, 0);
+    assert.equal(cap.out(), "", "nada no stdout");
+    assert.match(cap.err(), /sessão ses_nope não existe no kilo\.db/);
+    assert.doesNotMatch(cap.err(), /pulada/, "a recusa por item não existe mais");
+  } finally {
+    cap.restore();
+  }
 });
 
-test("cli_ingest_prefix_attack: /ws-evil não casa /ws (pulada, exit 0)", async () => {
+test("cli_ingest_prefix_aborts_all: /ws-evil não casa /ws ⇒ exit 2, zero chamadas", async () => {
   const ws = "/ws";
   const { calls, deps } = ingestDeps({
     ingestBackend: fakeBackend((sql: string) => {
@@ -914,13 +1241,425 @@ test("cli_ingest_prefix_attack: /ws-evil não casa /ws (pulada, exit 0)", async 
       return [];
     }),
   });
-  const code = await runCli(
-    { workspace: ws, mode: "auto", ingest: { ids: ["ses_evil"], all: false } },
-    { ...deps, loadConfigState: () => ({}) } as never,
-  );
-  assert.equal(code, 0, "prefixo ingênuo não pode vazar sessão alheia");
-  assert.equal(calls.length, 0);
+  const cap = captureConsole();
+  try {
+    const code = await runCli(
+      { workspace: ws, mode: "auto", ingest: { kind: "ids", ids: ["ses_evil"] } },
+      { ...deps, loadConfigState: () => ({}) } as never,
+    );
+    assert.equal(code, 2, "prefixo ingênuo não pode vazar sessão alheia");
+    assert.equal(calls.length, 0);
+    assert.equal(cap.out(), "", "nada no stdout");
+    assert.match(cap.err(), /ses_evil não pertence ao workspace \/ws/);
+  } finally {
+    cap.restore();
+  }
 });
+
+test("cli_ingest_recent: recent com 3 sessões ⇒ 1 chamada, a mais nova", async () => {
+  const ws = tmpDir("graph-ingest-cli-");
+  mkdirSync(join(ws, ".kilo"), { recursive: true });
+  writeFileSync(
+    join(ws, CONFIG_STATE_REL_PATH),
+    JSON.stringify({ ingest: { enabled: true } }),
+  );
+  const { calls, deps } = ingestDeps({
+    ingestBackend: sessionsBackend([
+      { id: "ses_1", project_id: "p", directory: ws, worktree: ws, time_created: 100 },
+      { id: "ses_2", project_id: "p", directory: ws, worktree: ws, time_created: 200 },
+      { id: "ses_3", project_id: "p", directory: ws, worktree: ws, time_created: 300 },
+    ]),
+  });
+  const code = await runCli(
+    { workspace: ws, mode: "auto", ingest: { kind: "recent", count: 1 } },
+    deps,
+  );
+  assert.equal(code, 0);
+  assert.deepEqual(calls.map((c) => c.sessionId), ["ses_3"]);
+});
+
+test("cli_ingest_recent_window: recent~3 com 5 sessões ⇒ ids exatos da janela mais nova", async () => {
+  const ws = tmpDir("graph-ingest-cli-");
+  mkdirSync(join(ws, ".kilo"), { recursive: true });
+  writeFileSync(
+    join(ws, CONFIG_STATE_REL_PATH),
+    JSON.stringify({ ingest: { enabled: true } }),
+  );
+  const { calls, deps } = ingestDeps({
+    ingestBackend: sessionsBackend([
+      { id: "ses_1", project_id: "p", directory: ws, worktree: ws, time_created: 100 },
+      { id: "ses_2", project_id: "p", directory: ws, worktree: ws, time_created: 200 },
+      { id: "ses_3", project_id: "p", directory: ws, worktree: ws, time_created: 300 },
+      { id: "ses_4", project_id: "p", directory: ws, worktree: ws, time_created: 400 },
+      { id: "ses_5", project_id: "p", directory: ws, worktree: ws, time_created: 500 },
+    ]),
+  });
+  const cap = captureConsole();
+  try {
+    const code = await runCli(
+      { workspace: ws, mode: "auto", ingest: { kind: "recent", count: 3 } },
+      deps,
+    );
+    assert.equal(code, 0);
+    // `slice(0,count)` daria [1,2,3]; a janela é a MAIS NOVA (slice(-count)).
+    assert.deepEqual(calls.map((c) => c.sessionId), ["ses_3", "ses_4", "ses_5"]);
+    assert.match(cap.out(), /seleção=recent~3 /, "rótulo canônico no resumo");
+    assert.match(cap.out(), /sessões=3 /);
+    assert.doesNotMatch(cap.out(), /ajustado/, "sem clamp: 3 de 5 disponíveis");
+    assert.equal(cap.err(), "", "nenhum erro no stderr");
+  } finally {
+    cap.restore();
+  }
+});
+
+test("cli_ingest_recent_clamp: recent~9 com 2 sessões ⇒ exit 0, 2 chamadas, aviso no stdout", async () => {
+  const ws = tmpDir("graph-ingest-cli-");
+  mkdirSync(join(ws, ".kilo"), { recursive: true });
+  writeFileSync(
+    join(ws, CONFIG_STATE_REL_PATH),
+    JSON.stringify({ ingest: { enabled: true } }),
+  );
+  const { calls, deps } = ingestDeps({
+    ingestBackend: sessionsBackend([
+      { id: "ses_1", project_id: "p", directory: ws, worktree: ws, time_created: 100 },
+      { id: "ses_2", project_id: "p", directory: ws, worktree: ws, time_created: 200 },
+    ]),
+  });
+  const cap = captureConsole();
+  try {
+    const code = await runCli(
+      { workspace: ws, mode: "auto", ingest: { kind: "recent", count: 9 } },
+      deps,
+    );
+    assert.equal(code, 0);
+    assert.deepEqual(calls.map((c) => c.sessionId), ["ses_1", "ses_2"]);
+    assert.match(
+      cap.out(),
+      /recent~9 ajustado para 2 sessão\(ões\) disponível\(is\)/,
+      "clamp avisa no stdout",
+    );
+    assert.equal(cap.err(), "", "clamp não é erro (nada no stderr)");
+  } finally {
+    cap.restore();
+  }
+});
+
+test("cli_ingest_recent_empty: recent em workspace sem sessões ⇒ exit 2", async () => {
+  const ws = tmpDir("graph-ingest-cli-");
+  mkdirSync(join(ws, ".kilo"), { recursive: true });
+  writeFileSync(
+    join(ws, CONFIG_STATE_REL_PATH),
+    JSON.stringify({ ingest: { enabled: true } }),
+  );
+  const { calls, deps } = ingestDeps({ ingestBackend: sessionsBackend([]) });
+  const cap = captureConsole();
+  try {
+    const code = await runCli(
+      { workspace: ws, mode: "auto", ingest: { kind: "recent", count: 1 } },
+      deps,
+    );
+    assert.equal(code, 2);
+    assert.equal(calls.length, 0);
+    assert.equal(cap.out(), "", "nada no stdout");
+    assert.match(cap.err(), /nenhuma sessão do workspace/);
+  } finally {
+    cap.restore();
+  }
+});
+
+// Stub que GRAVA um marcador em `rt.statePath` quando chamado: só assim o
+// teste de "não escreveu estado" deixa de ser vácuo (se o arquivo estivesse
+// ausente por qualquer outro motivo, o controle positivo falharia).
+function writingIngestStub(calls: Array<{ sessionId: string; drainAll: boolean }>) {
+  return (async (
+    rt: { statePath: string },
+    _backend: unknown,
+    sessionId: string,
+    drainAll: boolean,
+  ) => {
+    calls.push({ sessionId, drainAll });
+    const prev = existsSync(rt.statePath) ? readFileSync(rt.statePath, "utf-8") : "";
+    writeFileSync(rt.statePath, `${prev}STUB_CALLED ${sessionId}\n`);
+    return [{ sent: true, rows: 1, jobId: "job_stub" }];
+  }) as never;
+}
+
+test("cli_ingest_rejected_writes_no_state: estado byte-idêntico no abort (não-vacuum)", async () => {
+  const ws = tmpDir("graph-ingest-cli-");
+  mkdirSync(join(ws, ".kilo"), { recursive: true });
+  writeFileSync(
+    join(ws, CONFIG_STATE_REL_PATH),
+    JSON.stringify({ ingest: { enabled: true } }),
+  );
+  const statePath = join(ws, ".kilo", "graph-ingest.json");
+  const sentinel = '{"sessions":{"ses_keep":{"last_ts":1,"last_id":"x"}},"sentBatchHashes":[]}\n';
+  writeFileSync(statePath, sentinel);
+  const before = statSync(statePath);
+  const calls: Array<{ sessionId: string; drainAll: boolean }> = [];
+  const { deps } = ingestDeps({
+    ingestBackend: sessionsBackend([
+      { id: "ses_ok", project_id: "p", directory: ws, worktree: ws, time_created: 1 },
+    ]),
+    runIngestFn: writingIngestStub(calls),
+  });
+  const cap = captureConsole();
+  let code: number;
+  try {
+    code = await runCli(
+      { workspace: ws, mode: "auto", ingest: { kind: "ids", ids: ["ses_ok", "nope"] } },
+      deps,
+    );
+    assert.equal(cap.out(), "", "§7: nada no stdout (sem linha de sucesso/resumo)");
+    assert.match(cap.err(), /sessão nope não existe/);
+  } finally {
+    cap.restore();
+  }
+  assert.equal(code, 2);
+  assert.equal(calls.length, 0, "nenhuma chamada a runIngest");
+  assert.equal(readFileSync(statePath, "utf-8"), sentinel, "conteúdo intacto");
+  const after = statSync(statePath);
+  assert.equal(after.mtimeMs, before.mtimeMs, "mtime intacto (nada reescrito)");
+});
+
+test("cli_ingest_accepted_writes_state: controle positivo do stub que grava", async () => {
+  const ws = tmpDir("graph-ingest-cli-");
+  mkdirSync(join(ws, ".kilo"), { recursive: true });
+  writeFileSync(
+    join(ws, CONFIG_STATE_REL_PATH),
+    JSON.stringify({ ingest: { enabled: true } }),
+  );
+  const statePath = join(ws, ".kilo", "graph-ingest.json");
+  const sentinel = '{"sessions":{},"sentBatchHashes":[]}\n';
+  writeFileSync(statePath, sentinel);
+  const calls: Array<{ sessionId: string; drainAll: boolean }> = [];
+  const { deps } = ingestDeps({
+    ingestBackend: sessionsBackend([
+      { id: "ses_ok", project_id: "p", directory: ws, worktree: ws, time_created: 1 },
+    ]),
+    runIngestFn: writingIngestStub(calls),
+  });
+  const code = await runCli(
+    { workspace: ws, mode: "auto", ingest: { kind: "ids", ids: ["ses_ok"] } },
+    deps,
+  );
+  assert.equal(code, 0);
+  assert.equal(calls.length, 1, "seleção válida chama o stub");
+  assert.match(
+    readFileSync(statePath, "utf-8"),
+    /STUB_CALLED ses_ok/,
+    "o MESMO stub grava quando chamado — o teste acima detectaria a escrita",
+  );
+});
+
+test("cli_ingest_close_called_on_abort: backend é fechado após seleção rejeitada", async () => {
+  const ws = tmpDir("graph-ingest-cli-");
+  mkdirSync(join(ws, ".kilo"), { recursive: true });
+  writeFileSync(
+    join(ws, CONFIG_STATE_REL_PATH),
+    JSON.stringify({ ingest: { enabled: true } }),
+  );
+  let closed = 0;
+  const base = sessionsBackend([]);
+  const backend = {
+    query: (sql: string, params: unknown[]) => base.query(sql, params),
+    close: () => {
+      closed += 1;
+    },
+  };
+  const { calls, deps } = ingestDeps({ ingestBackend: backend });
+  const cap = captureConsole();
+  let code: number;
+  try {
+    code = await runCli(
+      { workspace: ws, mode: "auto", ingest: { kind: "ids", ids: ["ses_nope"] } },
+      deps,
+    );
+    assert.equal(cap.out(), "", "nada no stdout");
+  } finally {
+    cap.restore();
+  }
+  assert.equal(code, 2);
+  assert.equal(calls.length, 0);
+  assert.equal(closed, 1, "provider.close() delegado ao backend injetado (§8)");
+});
+
+test("cli_ingest_close_throwing_does_not_mask_exit: close que lança mantém exit 2", async () => {
+  const ws = tmpDir("graph-ingest-cli-");
+  mkdirSync(join(ws, ".kilo"), { recursive: true });
+  writeFileSync(
+    join(ws, CONFIG_STATE_REL_PATH),
+    JSON.stringify({ ingest: { enabled: true } }),
+  );
+  const base = sessionsBackend([]);
+  const backend = {
+    query: (sql: string, params: unknown[]) => base.query(sql, params),
+    close: () => {
+      throw new Error("close boom");
+    },
+  };
+  const { deps } = ingestDeps({ ingestBackend: backend });
+  const cap = captureConsole();
+  let code: number;
+  try {
+    code = await runCli(
+      { workspace: ws, mode: "auto", ingest: { kind: "ids", ids: ["ses_nope"] } },
+      deps,
+    );
+  } finally {
+    cap.restore();
+  }
+  assert.equal(code, 2, "o exit code do abort não é mascarado pelo close");
+});
+
+test("cli_ingest_open_failure_exit_1: kilo.db inexistente ⇒ exit 1, nada no stdout", async () => {
+  const ws = tmpDir("graph-ingest-cli-");
+  mkdirSync(join(ws, ".kilo"), { recursive: true });
+  writeFileSync(
+    join(ws, CONFIG_STATE_REL_PATH),
+    JSON.stringify({ ingest: { enabled: true } }),
+  );
+  const calls: Array<{ sessionId: string; drainAll: boolean }> = [];
+  const cap = captureConsole();
+  try {
+    const code = await runCli(
+      { workspace: ws, mode: "auto", ingest: { kind: "ids", ids: ["ses_a"] } },
+      {
+        git: fakeGit(),
+        dbPath: join(ws, "missing", "kilo.db"),
+        runIngestFn: writingIngestStub(calls),
+      } as never,
+    );
+    assert.equal(code, 1, "falha de abertura do banco mantém o exit 1");
+    assert.equal(cap.out(), "", "nada no stdout");
+    assert.equal(calls.length, 0, "nenhum runIngest no caminho de abertura falha");
+    // A falha de abertura é reportada pelo `logFatal` do `onError` (comportamento
+    // existente, §6/§8): não é linha de sucesso nem resumo.
+    assert.doesNotMatch(cap.out(), /drenada|concluído/);
+  } finally {
+    cap.restore();
+  }
+});
+
+test("cli_ingest_empty_session_success: sessão com 0 mensagens é SUCESSO (rows=0)", async () => {
+  const ws = tmpDir("graph-ingest-cli-");
+  mkdirSync(join(ws, ".kilo"), { recursive: true });
+  writeFileSync(
+    join(ws, CONFIG_STATE_REL_PATH),
+    JSON.stringify({ ingest: { enabled: true } }),
+  );
+  const calls: Array<{ sessionId: string; drainAll: boolean }> = [];
+  const { deps } = ingestDeps({
+    ingestBackend: sessionsBackend([
+      { id: "ses_vazia", project_id: "p", directory: ws, worktree: ws, time_created: 1 },
+    ]),
+    runIngestFn: (async (
+      _rt: unknown,
+      _backend: unknown,
+      sessionId: string,
+      drainAll: boolean,
+    ) => {
+      calls.push({ sessionId, drainAll });
+      return [];
+    }) as never,
+  });
+  const cap = captureConsole();
+  try {
+    const code = await runCli(
+      { workspace: ws, mode: "auto", ingest: { kind: "ids", ids: ["ses_vazia"] } },
+      deps,
+    );
+    assert.equal(code, 0, "sessão vazia NÃO é 'zero elegível'");
+    assert.deepEqual(calls.map((c) => c.sessionId), ["ses_vazia"], "é drenada");
+    assert.match(
+      cap.out(),
+      /sessão ses_vazia drenada \(lotes_enviados=0 rows=0\)/,
+      "linha de sucesso com rows=0",
+    );
+    assert.match(cap.out(), /sessões=1 .*rows=0/, "contada no resumo com rows=0");
+  } finally {
+    cap.restore();
+  }
+});
+
+test("cli_ingest_exclusive_exit_2: exclusividade via main ⇒ exit 2 no stderr", async () => {
+  const cap = captureConsole();
+  try {
+    const code = await main([
+      "--workspace",
+      "/w",
+      "--ingest",
+      "a",
+      "--ingest",
+      "recent",
+    ]);
+    assert.equal(code, 2);
+    assert.match(cap.err(), /apenas um seletor/, "mensagem visível no stderr");
+    assert.equal(cap.out(), "", "nada no stdout (§7)");
+  } finally {
+    cap.restore();
+  }
+});
+
+test("cli_ingest_summary_label: rótulo canônico da seleção no resumo", async () => {
+  const ws = tmpDir("graph-ingest-cli-");
+  mkdirSync(join(ws, ".kilo"), { recursive: true });
+  writeFileSync(
+    join(ws, CONFIG_STATE_REL_PATH),
+    JSON.stringify({ ingest: { enabled: true } }),
+  );
+  const { deps } = ingestDeps({
+    ingestBackend: sessionsBackend([
+      { id: "ses_1", project_id: "p", directory: ws, worktree: ws, time_created: 100 },
+      { id: "ses_2", project_id: "p", directory: ws, worktree: ws, time_created: 200 },
+    ]),
+  });
+  const cases: Array<[string[], RegExp]> = [
+    [["--ingest", "ses_1", "ses_2"], /seleção=ids=2 /],
+    // Dedupe: `ids=<n>` é a contagem RESOLVIDA, coerente com `sessões=`.
+    [["--ingest", "ses_1", "ses_2", "ses_1"], /seleção=ids=2 /],
+    [["--ingest", "recent"], /seleção=recent /],
+    [["--ingest", "recent~1"], /seleção=recent /],
+    [["--ingest", "recent~01"], /seleção=recent /],
+    [["--ingest", "recent~007"], /seleção=recent~7 /],
+    [["--ingest", "--all"], /seleção=all /],
+  ];
+  for (const [argv, re] of cases) {
+    const parsed = parseArgs(["--workspace", ws, ...argv]);
+    assert.ok(!("error" in parsed), argv.join(" "));
+    const cap = captureConsole();
+    try {
+      const code = await runCli(parsed as never, deps);
+      assert.equal(code, 0);
+      assert.match(cap.out(), re, argv.join(" "));
+    } finally {
+      cap.restore();
+    }
+  }
+});
+
+// Captura separada de stdout/stderr (o padrão de `reportLine`/`reportError`).
+function captureConsole(): { out: () => string; err: () => string; restore: () => void } {
+  const out: string[] = [];
+  const err: string[] = [];
+  const origOut = process.stdout.write.bind(process.stdout);
+  const origErr = process.stderr.write.bind(process.stderr);
+  (process.stdout as unknown as { write: (c: string) => boolean }).write = (c: string) => {
+    out.push(c);
+    return true;
+  };
+  (process.stderr as unknown as { write: (c: string) => boolean }).write = (c: string) => {
+    err.push(c);
+    return true;
+  };
+  return {
+    out: () => out.join(""),
+    err: () => err.join(""),
+    restore: () => {
+      (process.stdout as unknown as { write: unknown }).write = origOut;
+      (process.stderr as unknown as { write: unknown }).write = origErr;
+    },
+  };
+}
 
 test("cli_main_error_visible: erro de args aparece no console (não só no arquivo)", async () => {
   // Regressão: `log()` vai só para `/tmp/kilocode-graph-plugin.log` — o usuário
