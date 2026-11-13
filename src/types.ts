@@ -347,7 +347,10 @@ export interface Config {
   ingest: {
     /** Liga a ingestão assíncrona (default `false`). */
     enabled: boolean;
-    /** Tamanho do lote lido do banco (decisão do dono; default 20). */
+    /**
+     * Teto de mensagens **com conteúdo** por episódio (E4-S7c; default 60).
+     * Não é mais limiar de gatilho nem contagem de linhas lidas.
+     */
     batch_size: number;
     /** Teto de hashes de lote por workspace (L-2; default 5000). */
     max_hashes: number;

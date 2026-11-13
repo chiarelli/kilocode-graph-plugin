@@ -21,8 +21,12 @@ import {
   buildBatch,
   batchHash,
   latestReferenceTime,
+  MAX_BODY_BYTES,
+  MAX_SLICE_BYTES,
   renderBody,
+  renderBodyWithinLimit,
   shouldSend,
+  utf8Bytes,
 } from "../src/ingest/batch.ts";
 import {
   createBackendProvider,
@@ -1011,6 +1015,32 @@ test("session_id_from_event: message.updated (info.sessionID) e session.idle (se
   assert.equal(sessionIdFromEvent({ type: "message.updated", properties: {} }), null);
 });
 
+test("hook_repassa_batch_size: o hook aplica o teto recebido (60 ⇒ fatias de 60)", async () => {
+  // Comportamental: `cfg.batch_size = 60` chega ao `runIngest` do hook. Um
+  // turno de 70 mensagens sai em 2 fatias de 60 + 10; se o teto se perdesse
+  // (default antigo 20), sairiam 4 fatias.
+  const { statePath, cleanup } = tmpState();
+  try {
+    const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 69 }] }]);
+    const { client, calls } = stubClient(async () => ({ job_id: "j" }));
+    const hooks = ingestHook({
+      cfg: { enabled: true, batch_size: 60, max_hashes: 100 },
+      dbPath: "ignored",
+      statePath,
+      client,
+      backend: makeBackend(rows),
+    });
+    await hooks.event({
+      event: { type: "session.idle", properties: { sessionID: "ses_a" } },
+    });
+    await waitFor(() => calls.length >= 2, 5000);
+    assert.equal(calls.length, 2, "60 + 10 ⇒ 2 fatias (não 4)");
+    assert.equal(calls[0]!.body.split("\n\n").length, 60);
+  } finally {
+    cleanup();
+  }
+});
+
 test("hook_disabled: desligado ⇒ nenhum evento dispara a rotina", async () => {
   const { statePath, cleanup } = tmpState();
   try {
@@ -1786,10 +1816,13 @@ test("s3_owner_example_63_20: turno de 63 msgs com teto 20 ⇒ 3 fatias de 20 + 
     );
     const bodies = await drain(statePath, backend, 20);
     assert.equal(bodies.length, 4, "3 fatias cheias + 1 resto");
+    // A 1ª fatia começa no abridor e não o repete (20 linhas).
     assert.equal(bodies[0]!.split("\n\n").length, 20);
-    assert.equal(bodies[1]!.split("\n\n").length, 20);
-    // Continuação: o cabeçalho do turno entra no topo da 2ª/3ª fatias (S7c
-    // fixa o cabeçalho; aqui a contagem inclui a linha do abridor).
+    assert.match(bodies[0]!, /^user: pedido/);
+    // Continuação: o cabeçalho do turno entra no topo (decisão 5), então a
+    // linha do abridor é ADICIONAL ao teto de mensagens de conteúdo.
+    assert.equal(bodies[1]!.split("\n\n").length, 21);
+    assert.match(bodies[1]!, /^user: pedido/);
     assert.equal(bodies[3]!.split("\n\n").at(-1), "assistant: #62 xxxx");
     const st = loadState(statePath);
     assert.equal(st.sessions.ses_a!.last_id, "msg_062", "cursor cobriu as 63");
@@ -2216,6 +2249,352 @@ test("s7a_invalid_rows_close_instead_of_open: janela só-inválida não devolve 
   assert.equal(read.last, null);
   assert.equal(read.closed, true, "sem progresso possível: fecha em vez de dizer aberto");
   assert.equal(read.more, false);
+});
+
+// ---------------------------------------------------------------------------
+// E4-S7c — split por teto de mensagens e de bytes; cabeçalho em toda fatia
+// ---------------------------------------------------------------------------
+
+/** Lê todas as fatias de um turno, drenando até esgotar (limites reais). */
+function readAllSlices(
+  backend: SqliteBackend,
+  limits: Partial<import("../src/ingest/db.ts").TurnLimits> = {},
+): import("../src/ingest/db.ts").TurnRead[] {
+  const out: import("../src/ingest/db.ts").TurnRead[] = [];
+  let cursor = { last_ts: 0, last_id: "" };
+  for (let i = 0; i < 50; i++) {
+    const t = readTurn(backend, "ses_a", cursor, {
+      maxMessages: 60,
+      maxBytes: MAX_SLICE_BYTES,
+      closedByAge: true,
+      ...limits,
+    });
+    if (t.messages.length === 0) break;
+    out.push(t);
+    if (!t.last) break;
+    cursor = t.last;
+    if (!t.more) break;
+  }
+  return out;
+}
+
+test("s7c_cap_sixty: turno com 130 msgs de conteúdo ⇒ 3 fatias (60/60/10)", () => {
+  const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 129 }] }]);
+  const slices = readAllSlices(makeBackend(rows));
+  assert.equal(slices.length, 3);
+  assert.deepEqual(slices.map((s) => s.messages.length), [60, 60, 10]);
+  assert.equal(slices[0]!.more, true);
+  assert.equal(slices[1]!.more, true);
+  assert.equal(slices[2]!.more, false);
+});
+
+test("s7c_cap_exact_no_false_more: 60 msgs + `user` seguinte ⇒ 1 fatia, more=false", () => {
+  const { rows } = genTurns([
+    { opener: { text: "pedido" }, assistants: [{ count: 59 }] },
+    { opener: { text: "proximo" }, assistants: [{ count: 2 }] },
+  ]);
+  const first = readTurn(makeBackend(rows), "ses_a", { last_ts: 0, last_id: "" }, {
+    maxMessages: 60,
+    maxBytes: MAX_SLICE_BYTES,
+    closedByAge: true,
+  });
+  assert.equal(first.messages.length, 60);
+  assert.equal(first.more, false);
+  assert.equal(first.closed, true);
+});
+
+test("s7c_cap_counts_content_only: 200 linhas, 60 com texto ⇒ 1 fatia", () => {
+  const { rows } = genTurns([
+    { opener: { text: "pedido" }, assistants: [{ count: 59 }], nonContent: [{ count: 140 }] },
+  ]);
+  const slices = readAllSlices(makeBackend(rows));
+  assert.equal(slices.length, 1);
+  assert.equal(slices[0]!.messages.length, 60);
+});
+
+test("s7c_byte_cap_splits: 3 msgs de 20 KB ⇒ 2 fatias, nenhuma acima de 49.152 B", () => {
+  const { rows } = genTurns([
+    {
+      opener: { text: "pedido" },
+      assistants: [{ bytes: 20 * 1024, count: 3 }],
+    },
+  ]);
+  const backend = makeBackend(rows);
+  const slices = readAllSlices(backend);
+  assert.equal(slices.length, 2, "20 KB + 20 KB + cabeçalho estoura 48 KB");
+  for (const s of slices) {
+    const body = renderBody(s.messages, s.opener, s.isContinuation);
+    assert.ok(utf8Bytes(body) <= MAX_SLICE_BYTES, `fatia de ${utf8Bytes(body)} B`);
+  }
+});
+
+test("s7c_single_message_over_cap: 1 msg de 50 KB ⇒ 1 fatia, não pica a mensagem", () => {
+  // Turno de UMA mensagem de 50 KB: a exceção da decisão 4 — a mensagem sozinha
+  // passa do teto e entra inteira.
+  const rows: FakeMsg[] = [
+    {
+      id: "msg_000",
+      session_id: "ses_a",
+      time_created: 1000,
+      role: "user",
+      texts: [textOfBytes(50 * 1024, 0)],
+    },
+  ];
+  const slices = readAllSlices(makeBackend(rows));
+  assert.equal(slices.length, 1);
+  assert.equal(slices[0]!.messages.length, 1, "a mensagem grande entra inteira");
+  assert.ok(slices[0]!.messages[0]!.content.length >= 50 * 1024);
+});
+
+test("s7c_single_message_over_cap_isolated: 50 KB sozinho na fatia 2 vai inteiro", () => {
+  // Abridor pequeno + mensagem de 50 KB: a fatia 2 é a mensagem sozinha (com o
+  // cabeçalho), e a mensagem NÃO é picada.
+  const big = textOfBytes(50 * 1024, 1);
+  const rows: FakeMsg[] = [
+    { id: "msg_000", session_id: "ses_a", time_created: 1000, role: "user", texts: ["pedido"] },
+    { id: "msg_001", session_id: "ses_a", time_created: 1001, role: "assistant", texts: [big] },
+  ];
+  const slices = readAllSlices(makeBackend(rows));
+  assert.equal(slices.length, 2);
+  assert.equal(slices[1]!.messages.length, 1);
+  assert.equal(slices[1]!.messages[0]!.content, big, "mensagem inteira na 2ª fatia");
+});
+
+test("s7c_header_full_text: `user` de 5.000 chars entra integral na continuação", () => {
+  const pedido = textOfBytes(5000, 0);
+  const { rows } = genTurns([
+    { opener: { text: pedido }, assistants: [{ bytes: 8, count: 130 }] },
+  ]);
+  const slices = readAllSlices(makeBackend(rows));
+  assert.equal(slices.length, 3);
+  for (const s of slices.slice(1)) {
+    assert.equal(s.isContinuation, true);
+    const body = renderBody(s.messages, s.opener, s.isContinuation);
+    assert.ok(body.startsWith(`user: ${pedido}`), "cabeçalho integral, sem corte");
+  }
+});
+
+test("s7c_header_every_slice: as fatias 2 e 3 contêm o `user`; a 1ª não repete", () => {
+  const { rows } = genTurns([
+    { opener: { text: "PEDIDO-UNICO" }, assistants: [{ bytes: 8, count: 129 }] },
+  ]);
+  const slices = readAllSlices(makeBackend(rows));
+  assert.equal(slices.length, 3);
+  const first = renderBody(slices[0]!.messages, slices[0]!.opener, slices[0]!.isContinuation);
+  const second = renderBody(slices[1]!.messages, slices[1]!.opener, slices[1]!.isContinuation);
+  const third = renderBody(slices[2]!.messages, slices[2]!.opener, slices[2]!.isContinuation);
+  assert.equal(
+    first.split("PEDIDO-UNICO").length - 1,
+    1,
+    "a 1ª fatia tem o pedido uma vez (é a própria mensagem)",
+  );
+  assert.ok(second.startsWith("user: PEDIDO-UNICO"), "2ª fatia leva o cabeçalho");
+  assert.ok(third.startsWith("user: PEDIDO-UNICO"), "3ª fatia também leva o cabeçalho");
+});
+
+test("s7c_header_counts_toward_bytes: `user` 40 KB + 2 msgs de 20 KB ⇒ cabeçalho conta", () => {
+  // Sem contar o cabeçalho, as DUAS mensagens de 20 KB caberiam juntas
+  // (≈41 KB < 49.152) ⇒ 2 fatias. Contando, cada uma vai com o cabeçalho de
+  // 40 KB (≈61 KB) ⇒ 3 fatias. É o `==3` que prova a contabilidade.
+  const rows: FakeMsg[] = [
+    { id: "msg_000", session_id: "ses_a", time_created: 1000, role: "user", texts: [textOfBytes(40 * 1024, 0)] },
+    { id: "msg_001", session_id: "ses_a", time_created: 1001, role: "assistant", texts: [textOfBytes(20 * 1024, 1)] },
+    { id: "msg_002", session_id: "ses_a", time_created: 1002, role: "assistant", texts: [textOfBytes(20 * 1024, 2)] },
+  ];
+  const slices = readAllSlices(makeBackend(rows));
+  assert.equal(slices.length, 3, "o cabeçalho força uma fatia por mensagem");
+  for (const s of slices) {
+    const body = renderBody(s.messages, s.opener, s.isContinuation);
+    assert.ok(utf8Bytes(body) < MAX_BODY_BYTES, `corpo ${utf8Bytes(body)} B < 64 KB`);
+  }
+  // A 2ª e a 3ª fatias levam o cabeçalho com os 40 KB integrais.
+  assert.equal(utf8Bytes(renderBody(slices[1]!.messages, slices[1]!.opener, true)) > MAX_SLICE_BYTES, true);
+});
+
+test("s7c_spec_two_rows_header_admitted: `user` 40 KB + msg 20 KB ⇒ 61 KB aceito", () => {
+  // O cenário literal da decisão 10: `[user]` + continuação `user+msg` = 61.459 B
+  // > 49.152 (o teto de fatia) e ≤ 65.536 (o do servidor) ⇒ aceito inteiro.
+  const rows: FakeMsg[] = [
+    { id: "msg_000", session_id: "ses_a", time_created: 1000, role: "user", texts: [textOfBytes(40 * 1024, 0)] },
+    { id: "msg_001", session_id: "ses_a", time_created: 1001, role: "assistant", texts: [textOfBytes(20 * 1024, 1)] },
+  ];
+  const slices = readAllSlices(makeBackend(rows));
+  assert.equal(slices.length, 2);
+  const cont = renderBodyWithinLimit(slices[1]!.messages, slices[1]!.opener, true);
+  assert.equal(cont.truncatedChars, 0, "não trunca: cabe nos 64 KB");
+  assert.ok(utf8Bytes(cont.body) > MAX_SLICE_BYTES, "acima do teto de fatia (exceção da decisão 4)");
+  assert.ok(utf8Bytes(cont.body) <= MAX_BODY_BYTES, "abaixo do teto do servidor");
+});
+
+test("s7c_header_too_big_truncates: `user` 50 KB + msg 20 KB ⇒ cabeçalho truncado + log", async () => {
+  const { statePath, cleanup } = tmpState();
+  const lines: string[] = [];
+  __setLogSink((l) => lines.push(l));
+  try {
+    const rows: FakeMsg[] = [
+      { id: "msg_000", session_id: "ses_a", time_created: 1000, role: "user", texts: [textOfBytes(50 * 1024, 0)] },
+      { id: "msg_001", session_id: "ses_a", time_created: 1001, role: "assistant", texts: [textOfBytes(20 * 1024, 1)] },
+    ];
+    const slices = readAllSlices(makeBackend(rows));
+    const last = slices.at(-1)!;
+    // A continuação precisa do cabeçalho: o corpo estouraria 64 KB ⇒ trunca.
+    const rendered = renderBodyWithinLimit(last.messages, last.opener, true);
+    assert.ok(rendered.truncatedChars > 0, "o cabeçalho foi truncado");
+    assert.ok(utf8Bytes(rendered.body) <= MAX_BODY_BYTES, `corpo ${utf8Bytes(rendered.body)} B`);
+    assert.match(rendered.body, /pedido truncado: \d+ chars/);
+
+    // E a ROTINA emite o log do truncamento (a spec exige "log emitido").
+    const { client } = stubClient(async () => ({ job_id: "j" }));
+    await runIngest(rt(statePath, client, { batch_size: 60 }), makeBackend(rows), "ses_a", true);
+    assert.ok(
+      lines.some((l) => l.includes("corpo truncado")),
+      "o truncamento é logado, nunca silencioso",
+    );
+  } finally {
+    __setLogSink(null);
+    cleanup();
+  }
+});
+
+test("s7c_null_opener_body_never_exceeds_64k: turno sem `user` também respeita o teto", () => {
+  // Decisão 2 admite turnos sem cabeçalho (sessão começa com assistant). Sem
+  // abridor não há o que truncar no topo — mas a garantia de 65.536 B continua
+  // absoluta, então o último recurso corta o FIM do corpo.
+  const rows: FakeMsg[] = [
+    { id: "msg_000", session_id: "ses_a", time_created: 1000, role: "assistant", texts: [textOfBytes(70 * 1024, 0)] },
+  ];
+  const slices = readAllSlices(makeBackend(rows));
+  assert.equal(slices.length, 1);
+  const rendered = renderBodyWithinLimit(slices[0]!.messages, slices[0]!.opener, false);
+  assert.equal(slices[0]!.opener, null, "sem abridor");
+  assert.ok(utf8Bytes(rendered.body) <= MAX_BODY_BYTES, `corpo ${utf8Bytes(rendered.body)} B`);
+  assert.equal(rendered.truncatedChars, -1, "marcado como último recurso");
+});
+
+test("s7c_emoji_header_no_split_surrogate: o corte do cabeçalho não parte um par", () => {
+  const emoji = "😀".repeat(11_500);
+  const rows: FakeMsg[] = [
+    { id: "msg_000", session_id: "ses_a", time_created: 1000, role: "user", texts: [emoji] },
+    { id: "msg_001", session_id: "ses_a", time_created: 1001, role: "assistant", texts: [textOfBytes(19_519, 1)] },
+  ];
+  const slices = readAllSlices(makeBackend(rows));
+  const last = slices.at(-1)!;
+  const rendered = renderBodyWithinLimit(last.messages, last.opener, true);
+  assert.ok(rendered.truncatedChars > 0);
+  assert.ok(utf8Bytes(rendered.body) <= MAX_BODY_BYTES);
+  // Nenhum lone surrogate no corpo: pares completos ou nenhum.
+  for (let i = 0; i < rendered.body.length; i++) {
+    const unit = rendered.body.charCodeAt(i);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = rendered.body.charCodeAt(i + 1);
+      assert.ok(next >= 0xdc00 && next <= 0xdfff, `high surrogate órfão na posição ${i}`);
+      i += 1;
+    } else {
+      assert.ok(!(unit >= 0xdc00 && unit <= 0xdfff), `low surrogate órfão na posição ${i}`);
+    }
+  }
+});
+
+test("s7c_wired_body_never_exceeds_64k: o corpo ENVIADO pela rotina respeita o teto", async () => {
+  const { statePath, cleanup } = tmpState();
+  try {
+    // 64 KB: a 1ª fatia é o cabeçalho truncado; a continuação cai no último
+    // recurso. O que o CLIENTE recebe nunca passa de 65.536 B.
+    const rows: FakeMsg[] = [
+      { id: "msg_000", session_id: "ses_a", time_created: 1000, role: "user", texts: [textOfBytes(64 * 1024, 0)] },
+      { id: "msg_001", session_id: "ses_a", time_created: 1001, role: "assistant", texts: [textOfBytes(64 * 1024, 1)] },
+    ];
+    const { client, calls } = stubClient(async () => ({ job_id: "j" }));
+    await runIngest(rt(statePath, client, { batch_size: 60 }), makeBackend(rows), "ses_a", true);
+    assert.ok(calls.length >= 1);
+    for (const c of calls) {
+      assert.ok(
+        utf8Bytes(c.body) <= MAX_BODY_BYTES,
+        `corpo enviado ${utf8Bytes(c.body)} B excede 65.536`,
+      );
+    }
+  } finally {
+    cleanup();
+  }
+});
+
+test("s7c_body_never_exceeds_64k: varredura de tamanhos ⇒ todo corpo ≤ 65.536 B", () => {
+  for (const kb of [1, 5, 20, 30, 40, 50, 64]) {
+    const rows: FakeMsg[] = [
+      { id: "msg_000", session_id: "ses_a", time_created: 1000, role: "user", texts: [textOfBytes(kb * 1024, 0)] },
+      { id: "msg_001", session_id: "ses_a", time_created: 1001, role: "assistant", texts: [textOfBytes(kb * 1024, 1)] },
+      { id: "msg_002", session_id: "ses_a", time_created: 1002, role: "assistant", texts: [textOfBytes(kb * 1024, 2)] },
+    ];
+    for (const s of readAllSlices(makeBackend(rows))) {
+      const rendered = renderBodyWithinLimit(s.messages, s.opener, s.isContinuation);
+      assert.ok(
+        utf8Bytes(rendered.body) <= MAX_BODY_BYTES,
+        `kb=${kb}: corpo ${utf8Bytes(rendered.body)} B excede 65.536`,
+      );
+    }
+  }
+});
+
+test("s7c_utf8_bytes_not_chars: 40k units UTF-16 de emoji ⇒ medido em bytes", () => {
+  // 20.000 emojis = 40.000 units UTF-16 = 80.000 bytes UTF-8. Com medição em
+  // CHARS (40.000) o teto de 49.152 não dispararia; em BYTES, a 2ª fatia é
+  // forçada. O split acontecer prova que a medição é em bytes.
+  const emoji = "😀".repeat(20_000);
+  assert.equal(emoji.length, 40_000, "chars/units UTF-16");
+  assert.equal(utf8Bytes(emoji), 80_000, "bytes UTF-8");
+  const rows: FakeMsg[] = [
+    { id: "msg_000", session_id: "ses_a", time_created: 1000, role: "user", texts: ["pedido"] },
+    { id: "msg_001", session_id: "ses_a", time_created: 1001, role: "assistant", texts: [emoji] },
+  ];
+  const slices = readAllSlices(makeBackend(rows));
+  assert.equal(slices.length, 2, "em bytes, a mensagem não cabe junto do cabeçalho");
+  // E a mensagem (com 80 KB) é admitida sozinha, inteira.
+  assert.equal(slices[1]!.messages[0]!.content, emoji);
+});
+
+test("s7c_message_updated_sends_all_closed_slices: turno de 261 ⇒ 5 fatias no MESMO gatilho", async () => {
+  const { statePath, cleanup } = tmpState();
+  try {
+    // 261 mensagens de conteúdo (o exemplo da spec): 60+60+60+60+21.
+    const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 260 }] }]);
+    const backend = makeBackend(rows);
+    const { client, calls } = stubClient(async () => ({ job_id: "j" }));
+    // `drainAll = false` (message.updated): o laço continua enquanto `closed`.
+    const outcomes = await runIngest(rt(statePath, client, { batch_size: 60 }), backend, "ses_a", false);
+    assert.equal(calls.length, 5, "as 5 fatias saem na mesma sequência de passadas");
+    assert.deepEqual(
+      outcomes.filter((o) => o.sent).map((o) => o.msgs),
+      [60, 60, 60, 60, 21],
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test("s7c_message_updated_stops_at_open_turn: turno aberto para o laço", async () => {
+  const { statePath, cleanup } = tmpState();
+  try {
+    const { rows } = genTurns([
+      { opener: { text: "p1" }, assistants: [{ count: 2 }] },
+      { opener: { text: "p2" }, assistants: [{ count: 2 }] },
+    ]);
+    const { client, calls } = stubClient(async () => ({ job_id: "j" }));
+    const outcomes = await runIngest(rt(statePath, client), makeBackend(rows), "ses_a", false);
+    assert.equal(calls.length, 1, "só o 1º turno (fechado) sai");
+    assert.equal(outcomes.at(-1)!.closed, false, "para na 1ª fatia aberta");
+  } finally {
+    cleanup();
+  }
+});
+
+test("s7c_render_body_first_slice_no_opener_duplication: 1ª fatia não repete o abridor", () => {
+  const opener: IngestMessage = { id: "u", role: "user", content: "pedido", time_created: 1 };
+  const msgs: IngestMessage[] = [
+    opener,
+    { id: "a", role: "assistant", content: "ok", time_created: 2 },
+  ];
+  assert.equal(renderBody(msgs, opener, false), "user: pedido\n\nassistant: ok");
+  assert.equal(renderBody(msgs.slice(1), opener, true), "user: pedido\n\nassistant: ok");
 });
 
 /** Backend fake com UMA sessão e seu projeto (vínculo `session→project`). */

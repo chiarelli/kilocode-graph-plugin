@@ -20,7 +20,14 @@ import {
   type MemtierClient,
 } from "../client.ts";
 import { debug, log, logFatal } from "../logger.ts";
-import { buildBatch } from "./batch.ts";
+import {
+  batchHash,
+  latestReferenceTime,
+  MAX_SLICE_BYTES,
+  renderBodyWithinLimit,
+  utf8Bytes,
+  type Batch,
+} from "./batch.ts";
 import {
   cursorBefore,
   findTurnOpener,
@@ -44,7 +51,10 @@ import {
 /** Config da ingestão (subconjunto de `ingest.*`). */
 export interface IngestConfig {
   enabled: boolean;
-  /** Tamanho do lote (decisão do dono; medido 20 = ótimo de custo). */
+  /**
+   * Teto de mensagens **com conteúdo** por episódio (E4-S7c; default 60). Não
+   * é limiar de gatilho nem contagem de linhas lidas.
+   */
   batch_size: number;
   /** Teto de hashes por workspace (L-2; aplicado na E4-S4). */
   max_hashes: number;
@@ -226,7 +236,7 @@ function migrateStrategy(rt: IngestRuntime, state: IngestState, backend: SqliteB
  * quando o envio falha (o próximo gatilho relê o mesmo lote).
  *
  * `drainAll` (E4-S3) é a **única** diferença entre os dois gatilhos: quando
- * `true` (`session.idle`), o limiar não barra — o **resto** (< `batch_size`) é
+ * `true` (`session.idle`), o turno aberto é fechado (`closedByAge`) — o **resto** (< `batch_size`) é
  * enviado, para nada ficar preso. Quando `false` (`message.updated`), só envia
  * com o lote cheio (abaixo do limiar, não envia).
  */
@@ -279,8 +289,7 @@ export async function ingestOnce(
     prev,
     {
       maxMessages,
-      // Teto de bytes entra na S7c (§10 da spec); por ora só o teto lógico.
-      maxBytes: 0,
+      maxBytes: MAX_SLICE_BYTES,
       // O dreno (`session.idle`/CLI) fecha o turno aberto; `message.updated`
       // não — ele espera a fronteira (S7d fixa a matriz completa).
       closedByAge: drainAll,
@@ -347,7 +356,24 @@ export async function ingestOnce(
     };
   }
 
-  const batch = buildBatch(messages, sessionId);
+  // Corpo com o cabeçalho da continuação (decisão 5) e o guard dos 64 KB do
+  // servidor (decisão 10): o abridor entra no orçamento e é truncado com marca
+  // se `abridor + mensagens` não couber.
+  const rendered = renderBodyWithinLimit(messages, turn.opener, turn.isContinuation);
+  if (rendered.truncatedChars !== 0) {
+    // `> 0` = cabeçalho truncado (decisão 10); `< 0` = último recurso (corpo
+    // que não caberia nem sem cabeçalho — mensagem maior que o limite do
+    // servidor). Os dois são **logados**, nunca silenciosos.
+    log(
+      `ingest: corpo truncado chars=${rendered.truncatedChars} ` +
+        `bytes=${utf8Bytes(rendered.body)} session=${sessionId}`,
+    );
+  }
+  const batch: Batch = {
+    body: rendered.body,
+    hash: batchHash(messages, sessionId),
+    referenceTime: latestReferenceTime(messages),
+  };
   if (hasSentBatch(state, batch.hash)) {
     if (last) {
       setCursor(state, sessionId, last);

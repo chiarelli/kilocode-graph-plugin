@@ -150,9 +150,11 @@ export const DEFAULTS = {
   ingest: {
     // Defaults desligados (preferência do dono, coerente com index/inject).
     enabled: false,
-    // Tamanho do lote (valor de config — decisão do dono). Medido: 20 é o
-    // ponto de custo ótimo (~140× mais barato que batch=1, qualidade ~igual).
-    batch_size: 20,
+    // Teto de mensagens COM CONTEÚDO por episódio (E4-S7c). O significado
+    // mudou na E4-S7: deixou de ser "quantas linhas ler" e de ser limiar de
+    // gatilho (91,0% dos turnos têm <20 mensagens de conteúdo e ficariam
+    // presos). 60 é o valor medido na §10.3 da RFC-005.
+    batch_size: 60,
     // Teto de hashes por workspace (L-2): FIFO ao ultrapassar (aplicado S4).
     max_hashes: 5000,
     // Timeout do `/v1/ingest` (responde 202 imediato; folga p/ fila).
