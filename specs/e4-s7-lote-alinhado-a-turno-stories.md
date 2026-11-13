@@ -1,4 +1,4 @@
-# E4-S6 — Lote de ingestão alinhado a turno (plano de stories)
+# E4-S7 — Lote de ingestão alinhado a turno (plano de stories)
 
 **Data:** 2026-11-13
 
@@ -19,7 +19,7 @@ reingere nada** (§10.2).
 
 **Tracer bullet:** **não** para a epic. Nenhuma camada **externa** nova é
 atravessada: banco → lote → HTTP → estado já são o caminho da E4 desde 2026-10-15.
-Há, porém, uma **fatia vertical mínima** embutida na S6a (um turno real do banco
+Há, porém, uma **fatia vertical mínima** embutida na S7a (um turno real do banco
 até o `202`), que existe para provar a disciplina de cursor antes de qualquer
 split — e é **código de produção** desde o começo, não protótipo.
 
@@ -53,8 +53,8 @@ completo; não há fatia mínima que deixe pontos deliberadamente abertos.
 > "conteúdo" e de "lote" está fixada abaixo e **é parte do contrato**, porque os
 > mesmos dados dão números diferentes sob definições diferentes.
 
-**Ordem de execução:** S6a → S6b → S6c → S6d → S6e (linear; S6c depende de S6a,
-S6d depende de S6c).
+**Ordem de execução:** S7a → S7b → S7c → S7d → S7e (linear; S7c depende de S7a,
+S7d depende de S7c).
 
 ---
 
@@ -107,7 +107,7 @@ Isso **não prova** que o evento nunca dispara: o SDK o define
 `docs/TRIGGER-INGESTAO.md` mediu **1** ocorrência. Mas prova que ele **não é um
 sinal com que se possa contar**: em **602** sessões, ninguém consegue demonstrar
 que o fallback do ADR-007 disparou. Consequência para esta epic: **o flush do
-turno aberto não pode depender de `session.idle`** (ver S6d). Sem isso, o último
+turno aberto não pode depender de `session.idle`** (ver S7d). Sem isso, o último
 turno de cada sessão — **43,6% de todo o conteúdo do corpus** (602 turnos) —
 ficaria sem ingestão.
 
@@ -120,7 +120,7 @@ commit.
 
 ### 1. `batch_size` é **teto de mensagens com conteúdo por episódio**, não limiar
 
-| | hoje | E4-S6 |
+| | hoje | E4-S7 |
 |---|---|---|
 | significado | quantas **linhas** ler da sessão | quantas **mensagens com conteúdo** cabem num episódio |
 | papel | limiar de gatilho **e** tamanho do lote | **só** tamanho máximo |
@@ -139,7 +139,7 @@ retorno é marginal.
 **`shouldSend` é removido.** Não fica como legado "para o caso de": uma função que
 existe e não é chamada é convite a reintroduzir o limiar. O teste que a pinava
 (`tests/ingest.test.ts:1534`) é substituído por um que pina a **ausência** de
-limiar (S6d).
+limiar (S7d).
 
 ### 2. O turno abre no primeiro `user` **com conteúdo**
 
@@ -267,7 +267,7 @@ abandonado não fique em memória indefinidamente.
 
 ### 8. A idempotência migra **junto**, e o cursor não é tocado
 
-**Decisão do dono (Q8, 2026-11-13): junto com a P5, na S6b.**
+**Decisão do dono (Q8, 2026-11-13): junto com a P5, na S7b.**
 
 Sob turnos, a chave `batchHash = djb2(role\0content)` (`batch.ts:31-39`) colide.
 Medido **sob a definição oficial** (turno abre só em `user` com conteúdo, cap 60):
@@ -419,7 +419,7 @@ progresso: toda passada que devolve linhas deve consumir ao menos uma, senão o
 
 ## Stories
 
-### E4-S6a — Leitura por turno: contagem por conteúdo e cursor janela≠consumida
+### E4-S7a — Leitura por turno: contagem por conteúdo e cursor janela≠consumida
 
 **Entrega:** `src/ingest/db.ts` — `readTurn` substitui `readBatch` no caminho da
 rotina; `src/ingest/routine.ts` usa a nova leitura e envia **um turno** por
@@ -514,22 +514,22 @@ avançando.
 
 | teste | arquivo | caso | esperado |
 |---|---|---|---|
-| `s6a_turn_read_single` | `tests/ingest.test.ts` | 1 user + 3 assistant, 1 turno | `messages.length = 4`, `closed = true`, `more = false`, `opener` é o `user`, `isContinuation = false` |
-| `s6a_turn_open_at_tail` | idem | user + 2 assistant, sem próximo user | `closed = false`, `more = false` |
-| `s6a_turn_frontier_stops` | idem | 2 turnos completos | a 1ª leitura para no 1º turno; o 2º turno **não** entra |
-| `s6a_frontier_user_not_consumed` | idem | 2 turnos | `last` = última linha do 1º turno; 2ª leitura **começa** na `user` do 2º |
-| `s6a_tail_noncontent_consumed` | idem | user + assistant + 29 linhas `tool` | `messages.length = 2` **e** `last` na 29ª linha `tool`; 2ª leitura devolve 0 linhas |
-| `s6a_tail_only_turn_no_deadlock` | idem | turno cujo conteúdo já foi consumido, resta só `tool` | 1ª leitura: `messages = []`, `last` avança; `isExhausted` = `true` na seguinte |
-| `s6a_content_count_ignores_nontext` | idem | 30 linhas, só 4 com texto | `maxMessages = 4` não corta; `rows = 30` |
-| `s6a_user_without_text_does_not_open` | idem | `user` sem texto no meio do turno | não divide o turno; não vira `opener` |
-| `s6a_opener_null_before_first_user` | idem | assistant antes de qualquer `user` | turno lido, `opener = null` |
-| `s6a_pagination_internal` | idem | turno de 300 linhas com `maxMessages = 200` | `rows > 256` (paginação), `messages.length = 200`, `more = true` |
-| `s6a_compaction_counts_as_content` | idem | `assistant` com `mode: "compaction"` | entra nas `messages` |
-| `s6a_read_error_no_advance` | idem (migra `s2_read_error_does_not_advance`) | falha em `part` | lança; cursor intacto |
+| `s7a_turn_read_single` | `tests/ingest.test.ts` | 1 user + 3 assistant, 1 turno | `messages.length = 4`, `closed = true`, `more = false`, `opener` é o `user`, `isContinuation = false` |
+| `s7a_turn_open_at_tail` | idem | user + 2 assistant, sem próximo user | `closed = false`, `more = false` |
+| `s7a_turn_frontier_stops` | idem | 2 turnos completos | a 1ª leitura para no 1º turno; o 2º turno **não** entra |
+| `s7a_frontier_user_not_consumed` | idem | 2 turnos | `last` = última linha do 1º turno; 2ª leitura **começa** na `user` do 2º |
+| `s7a_tail_noncontent_consumed` | idem | user + assistant + 29 linhas `tool` | `messages.length = 2` **e** `last` na 29ª linha `tool`; 2ª leitura devolve 0 linhas |
+| `s7a_tail_only_turn_no_deadlock` | idem | turno cujo conteúdo já foi consumido, resta só `tool` | 1ª leitura: `messages = []`, `last` avança; `isExhausted` = `true` na seguinte |
+| `s7a_content_count_ignores_nontext` | idem | 30 linhas, só 4 com texto | `maxMessages = 4` não corta; `rows = 30` |
+| `s7a_user_without_text_does_not_open` | idem | `user` sem texto no meio do turno | não divide o turno; não vira `opener` |
+| `s7a_opener_null_before_first_user` | idem | assistant antes de qualquer `user` | turno lido, `opener = null` |
+| `s7a_pagination_internal` | idem | turno de 300 linhas com `maxMessages = 200` | `rows > 256` (paginação), `messages.length = 200`, `more = true` |
+| `s7a_compaction_counts_as_content` | idem | `assistant` com `mode: "compaction"` | entra nas `messages` |
+| `s7a_read_error_no_advance` | idem (migra `s2_read_error_does_not_advance`) | falha em `part` | lança; cursor intacto |
 
 ---
 
-### E4-S6b — Estado versionado e hash `session+ids+content`
+### E4-S7b — Estado versionado e hash `session+ids+content`
 
 **Entrega:** `src/ingest/state.ts` (`strategy` em `IngestState`, `emptyState`,
 `loadState`, `saveState`), `src/ingest/batch.ts` (`batchHash`),
@@ -563,7 +563,7 @@ propriedade que faltava na chave antiga.
 O `loadState` atual **descarta campos desconhecidos** (`state.ts:101-122` devolve
 um objeto novo com `sessions`/`sentBatchHashes`/`sentBatches`, sem repassar nada
 mais), e `emptyState()` não tem `strategy`. Se só a interface mudar, `strategy`
-seria lida e **perdida** no `return`, e a migração rodaria a cada passada. A S6b
+seria lida e **perdida** no `return`, e a migração rodaria a cada passada. A S7b
 entrega, portanto:
 
 - `emptyState()` devolve `{ strategy: "turn-v1", sessions: {}, sentBatchHashes: [],
@@ -622,23 +622,23 @@ a decisão seja explícita.
 
 | teste | arquivo | caso | esperado |
 |---|---|---|---|
-| `s6b_strategy_default_legacy` | `tests/ingest.test.ts` | estado sem `strategy` | lê como `lines20-v1` |
-| `s6b_state_load_preserves_strategy` | idem | JSON com `strategy: "turn-v1"` | `loadState().strategy === "turn-v1"` |
-| `s6b_state_invalid_strategy_falls_back` | idem | `strategy: "v9"` | vira `lines20-v1`, sem reset |
-| `s6b_strategy_migrates_once` | idem | carrega + salva | `turn-v1`; `sessions`/`sentBatches` intactos; hashes vazios; log 1× |
-| `s6b_strategy_no_remigrate` | idem | já `turn-v1` | nada muda; sem log |
-| `s6b_migration_log_is_not_reset` | idem | migração | log contém "migrada" e **não** contém "resetado" |
-| `s6b_migration_rewinds_to_opener` | idem | cursor no meio de turno | cursor recua para antes do `user` abridor; turno remonta inteiro com `opener` |
-| `s6b_migration_no_opener_keeps_cursor` | idem | sessão começa com `assistant` | cursor inalterado |
-| `s6b_hash_no_collision_across_sessions` | idem | mesmo conteúdo, 2 sessões | hashes diferentes |
-| `s6b_hash_same_content_diff_ids` | idem | 4 lotes com o mesmo texto e ids distintos | 4 hashes distintos |
-| `s6b_hash_cross_session` | idem | mesmo conteúdo em 2 sessões | hashes distintos (16 grupos reais são assim) |
-| `s6b_hash_deterministic` | idem (migra `batch_hash_deterministic`) | mesmo lote/sessão | hash igual; conteúdo, role ou id muda ⇒ muda |
-| `s6b_hash_ids_matter` | idem | mesmo conteúdo, ids diferentes | hashes diferentes |
+| `s7b_strategy_default_legacy` | `tests/ingest.test.ts` | estado sem `strategy` | lê como `lines20-v1` |
+| `s7b_state_load_preserves_strategy` | idem | JSON com `strategy: "turn-v1"` | `loadState().strategy === "turn-v1"` |
+| `s7b_state_invalid_strategy_falls_back` | idem | `strategy: "v9"` | vira `lines20-v1`, sem reset |
+| `s7b_strategy_migrates_once` | idem | carrega + salva | `turn-v1`; `sessions`/`sentBatches` intactos; hashes vazios; log 1× |
+| `s7b_strategy_no_remigrate` | idem | já `turn-v1` | nada muda; sem log |
+| `s7b_migration_log_is_not_reset` | idem | migração | log contém "migrada" e **não** contém "resetado" |
+| `s7b_migration_rewinds_to_opener` | idem | cursor no meio de turno | cursor recua para antes do `user` abridor; turno remonta inteiro com `opener` |
+| `s7b_migration_no_opener_keeps_cursor` | idem | sessão começa com `assistant` | cursor inalterado |
+| `s7b_hash_no_collision_across_sessions` | idem | mesmo conteúdo, 2 sessões | hashes diferentes |
+| `s7b_hash_same_content_diff_ids` | idem | 4 lotes com o mesmo texto e ids distintos | 4 hashes distintos |
+| `s7b_hash_cross_session` | idem | mesmo conteúdo em 2 sessões | hashes distintos (16 grupos reais são assim) |
+| `s7b_hash_deterministic` | idem (migra `batch_hash_deterministic`) | mesmo lote/sessão | hash igual; conteúdo, role ou id muda ⇒ muda |
+| `s7b_hash_ids_matter` | idem | mesmo conteúdo, ids diferentes | hashes diferentes |
 
 ---
 
-### E4-S6c — Split: teto de mensagens, teto de bytes e cabeçalho em toda fatia
+### E4-S7c — Split: teto de mensagens, teto de bytes e cabeçalho em toda fatia
 
 **Entrega:** `src/ingest/batch.ts` (`renderBody` com cabeçalho),
 `src/ingest/routine.ts` (laço de fatias), `src/config.ts` + `src/types.ts` +
@@ -668,7 +668,7 @@ export function renderBody(
 - Timer de idade: `drainAll = true` **e** `closedByAge` checado pelo relógio — o
   turno só fecha se a idade venceu (decisão 7).
 
-**O laço de `!drainAll` hoje faz UMA passada** (`routine.ts:315-322`). A S6c muda
+**O laço de `!drainAll` hoje faz UMA passada** (`routine.ts:315-322`). A S7c muda
 isso: com turno fatiado, uma única passada deixaria 4 fatias de um turno de 261
 mensagens para 4 eventos futuros. O laço passa a continuar enquanto `closed`.
 
@@ -693,24 +693,24 @@ passadas do evento que detectou o excesso.
 
 | teste | arquivo | caso | esperado |
 |---|---|---|---|
-| `s6c_cap_sixty` | `tests/ingest.test.ts` | turno com 130 msgs de conteúdo | 3 fatias (60/60/10); `more` true nas duas primeiras |
-| `s6c_cap_exact_no_false_more` | idem | turno com exatamente 60 msgs + `user` seguinte | 1 fatia, `more = false`, `closed = true` |
-| `s6c_cap_counts_content_only` | idem | turno com 200 linhas e 60 com texto | 1 fatia; não parte |
-| `s6c_byte_cap_splits` | idem | 3 msgs de 20 KB | 2 fatias; nenhuma acima de 49.152 B |
-| `s6c_single_message_over_cap` | idem | 1 msg de 50 KB | 1 fatia; **não** pica a mensagem |
-| `s6c_header_full_text` | idem | `user` de 5.000 chars | cabeçalho com os 5.000 chars, sem truncar |
-| `s6c_header_every_slice` | idem | 130 msgs ⇒ 3 fatias | as fatias 2 e 3 **ambas** contêm o `user` |
-| `s6c_header_counts_toward_bytes` | idem | `user` de 40 KB + msg de 20 KB | corpo ≈61 KB: aceito (1 msg sozinha), **não** dividido |
-| `s6c_header_too_big_truncates` | idem | `user` de 50 KB + msg de 20 KB | cabeçalho truncado com marca; corpo ≤ 65.536 B; log emitido |
-| `s6c_body_never_exceeds_64k` | idem (propriedade) | varredura de tamanhos | todo corpo ≤ 65.536 B |
-| `s6c_utf8_bytes_not_chars` | idem | 20 KB de emoji (40k units UTF-16) | medido em bytes (`Buffer.byteLength`) |
+| `s7c_cap_sixty` | `tests/ingest.test.ts` | turno com 130 msgs de conteúdo | 3 fatias (60/60/10); `more` true nas duas primeiras |
+| `s7c_cap_exact_no_false_more` | idem | turno com exatamente 60 msgs + `user` seguinte | 1 fatia, `more = false`, `closed = true` |
+| `s7c_cap_counts_content_only` | idem | turno com 200 linhas e 60 com texto | 1 fatia; não parte |
+| `s7c_byte_cap_splits` | idem | 3 msgs de 20 KB | 2 fatias; nenhuma acima de 49.152 B |
+| `s7c_single_message_over_cap` | idem | 1 msg de 50 KB | 1 fatia; **não** pica a mensagem |
+| `s7c_header_full_text` | idem | `user` de 5.000 chars | cabeçalho com os 5.000 chars, sem truncar |
+| `s7c_header_every_slice` | idem | 130 msgs ⇒ 3 fatias | as fatias 2 e 3 **ambas** contêm o `user` |
+| `s7c_header_counts_toward_bytes` | idem | `user` de 40 KB + msg de 20 KB | corpo ≈61 KB: aceito (1 msg sozinha), **não** dividido |
+| `s7c_header_too_big_truncates` | idem | `user` de 50 KB + msg de 20 KB | cabeçalho truncado com marca; corpo ≤ 65.536 B; log emitido |
+| `s7c_body_never_exceeds_64k` | idem (propriedade) | varredura de tamanhos | todo corpo ≤ 65.536 B |
+| `s7c_utf8_bytes_not_chars` | idem | 20 KB de emoji (40k units UTF-16) | medido em bytes (`Buffer.byteLength`) |
 | `config_ingest_defaults` | `tests/config.test.ts` (migra) | — | `batch_size = 60` |
 | `config_ingest_env` | `tests/config.test.ts` | env `BATCH_SIZE=60` | honrado end-to-end |
 | `config_state_from_batch` | `tests/config.test.ts` | `configStateFrom` | repassa `batch_size` |
 
 ---
 
-### E4-S6d — Fim do limiar e flush por idade (30 min)
+### E4-S7d — Fim do limiar e flush por idade (30 min)
 
 **Entrega:** `src/ingest/batch.ts` (remove `shouldSend`), `src/ingest/routine.ts`
 (remove o portão; `closedByAge` no `readTurn`; `IngestOutcome.closed`),
@@ -831,27 +831,27 @@ dispara **imediatamente**, que é o oposto do pedido. O clamp é logado.
 
 | teste | arquivo | caso | esperado |
 |---|---|---|---|
-| `s6d_no_threshold_open_turn` | `tests/ingest.test.ts` | 3 msgs, turno aberto, `drainAll=false` | **não** envia; `closed = false` |
-| `s6d_frontier_sends` | idem | 2 turnos, `drainAll=false` | envia o 1º turno; para no aberto |
-| `s6d_drain_sends_open` | idem | turno aberto, `drainAll=true, closedByAge=true` | envia |
-| `s6d_drain_all_closed_slices` | idem | turno de 130 msgs, `drainAll=false` | envia as 3 fatias na **mesma** chamada |
-| `s6d_drain_terminates_on_exhausted` | idem | turno só-de-tool após conteúdo | dreno termina (`exhausted`), sem girar |
-| `s6d_age_flush` | idem | turno aberto, relógio +31 min | envia com `closedByAge` |
-| `s6d_age_under_limit` | idem | turno aberto, +29 min | não envia |
-| `s6d_pending_drain_keeps_age_flag` | idem | `idle` durante passada normal | o pedido consolidado leva `closedByAge = true` |
-| `s6d_timer_unref` | idem | timer criado | `hasRef() === false` |
-| `s6d_timer_rearmed_not_duplicated` | idem | 2 passadas com turno aberto | 1 timer vivo |
-| `s6d_timer_cleared_on_close` | idem | turno fecha | timer cancelado |
-| `s6d_dispose_clears_timers` | idem | `dispose` com turno aberto | nenhum timer vivo |
-| `s6d_no_timer_without_pending` | idem | sessão sem pendência | nenhum timer armado |
-| `s6d_timer_per_workspace` | idem | 2 hooks com `statePath` distintos | nenhum dispara no estado do outro |
+| `s7d_no_threshold_open_turn` | `tests/ingest.test.ts` | 3 msgs, turno aberto, `drainAll=false` | **não** envia; `closed = false` |
+| `s7d_frontier_sends` | idem | 2 turnos, `drainAll=false` | envia o 1º turno; para no aberto |
+| `s7d_drain_sends_open` | idem | turno aberto, `drainAll=true, closedByAge=true` | envia |
+| `s7d_drain_all_closed_slices` | idem | turno de 130 msgs, `drainAll=false` | envia as 3 fatias na **mesma** chamada |
+| `s7d_drain_terminates_on_exhausted` | idem | turno só-de-tool após conteúdo | dreno termina (`exhausted`), sem girar |
+| `s7d_age_flush` | idem | turno aberto, relógio +31 min | envia com `closedByAge` |
+| `s7d_age_under_limit` | idem | turno aberto, +29 min | não envia |
+| `s7d_pending_drain_keeps_age_flag` | idem | `idle` durante passada normal | o pedido consolidado leva `closedByAge = true` |
+| `s7d_timer_unref` | idem | timer criado | `hasRef() === false` |
+| `s7d_timer_rearmed_not_duplicated` | idem | 2 passadas com turno aberto | 1 timer vivo |
+| `s7d_timer_cleared_on_close` | idem | turno fecha | timer cancelado |
+| `s7d_dispose_clears_timers` | idem | `dispose` com turno aberto | nenhum timer vivo |
+| `s7d_no_timer_without_pending` | idem | sessão sem pendência | nenhum timer armado |
+| `s7d_timer_per_workspace` | idem | 2 hooks com `statePath` distintos | nenhum dispara no estado do outro |
 | `config_ingest_turn_max_age` | `tests/config.test.ts` | default | 1.800.000 ms |
 | `config_ingest_turn_max_age_invalid` | idem | `0`/`-5`/`abc`/`2.5` | default |
 | `config_ingest_turn_max_age_clamp` | idem | `999999999` | clamp 7 dias + log |
 
 ---
 
-### E4-S6e — Fechamento: E2E, fixture realista, docs e zero marcadores
+### E4-S7e — Fechamento: E2E, fixture realista, docs e zero marcadores
 
 **Entrega:** `tests/e2e/test_e2e_ingest.test.ts` migrado, fixture `genMsgs`
 substituída, `docs/ARCHITECTURE.md`, `src/README.md`, `docs/PRD.md` (FR-204),
@@ -889,45 +889,45 @@ para o teste comparar contra o resultado em vez de repetir a lógica de split �
 alternância, não por turno).
 
 **Superfície completa que a epic toca.** Nenhuma story anterior listava isto por
-inteiro, e é onde a implementação quebra silenciosamente (`tsc` ou import). A S6e
+inteiro, e é onde a implementação quebra silenciosamente (`tsc` ou import). A S7e
 confirma que **cada linha** foi tratada:
 
 | ponto | arquivo:linha | story dona |
 |---|---|---|
-| `shouldSend` export | `batch.ts:86` | S6d (remove) |
-| `shouldSend` import (rotina) | `routine.ts:23` | S6d |
-| `shouldSend` import (teste) | `tests/ingest.test.ts:25` | S6e |
-| `readBatch` export + tipo `ReadBatch` | `db.ts:130,351` | S6a |
-| `readBatch` import (rotina) | `routine.ts:24` | S6a |
-| `readBatch` import (teste) | `tests/ingest.test.ts:35` | S6e |
-| `readBatch` documentado | `src/README.md:214` | S6e |
-| `rows` em `IngestOutcome` | `routine.ts:107-122` | S6d (nova semântica) |
-| log `ingest sent … rows=…` | `routine.ts:253-257` | S6d/S6e |
-| `totalRows`/`rows` no CLI | `cli.ts:330,350,364` | S6d |
-| `DEFAULTS.ingest` | `config.ts:150-160` | S6c (`batch_size`), S6d (`turn_max_age_ms`) |
-| `Config.ingest` | `types.ts:347-356` | S6c/S6d |
-| `configStateFrom().ingest` | `config.ts:960-997` | S6c/S6d |
-| repasse no boot | `index.ts:209-214` | S6c/S6d |
-| repasse no CLI | `cli.ts:317-322` | S6c/S6d |
-| `IngestState` / `emptyState` / `loadState` | `state.ts:42,52,101-122` | S6b |
-| `batchHash` chamadas (sem `sessionId`) | `routine.ts:222`, `tests` | S6b |
-| `pendingDrain: Set` | `routine.ts:77` | S6d (`Map` com flag) |
+| `shouldSend` export | `batch.ts:86` | S7d (remove) |
+| `shouldSend` import (rotina) | `routine.ts:23` | S7d |
+| `shouldSend` import (teste) | `tests/ingest.test.ts:25` | S7e |
+| `readBatch` export + tipo `ReadBatch` | `db.ts:130,351` | S7a |
+| `readBatch` import (rotina) | `routine.ts:24` | S7a |
+| `readBatch` import (teste) | `tests/ingest.test.ts:35` | S7e |
+| `readBatch` documentado | `src/README.md:214` | S7e |
+| `rows` em `IngestOutcome` | `routine.ts:107-122` | S7d (nova semântica) |
+| log `ingest sent … rows=…` | `routine.ts:253-257` | S7d/S7e |
+| `totalRows`/`rows` no CLI | `cli.ts:330,350,364` | S7d |
+| `DEFAULTS.ingest` | `config.ts:150-160` | S7c (`batch_size`), S7d (`turn_max_age_ms`) |
+| `Config.ingest` | `types.ts:347-356` | S7c/S7d |
+| `configStateFrom().ingest` | `config.ts:960-997` | S7c/S7d |
+| repasse no boot | `index.ts:209-214` | S7c/S7d |
+| repasse no CLI | `cli.ts:317-322` | S7c/S7d |
+| `IngestState` / `emptyState` / `loadState` | `state.ts:42,52,101-122` | S7b |
+| `batchHash` chamadas (sem `sessionId`) | `routine.ts:222`, `tests` | S7b |
+| `pendingDrain: Set` | `routine.ts:77` | S7d (`Map` com flag) |
 
 **Testes quebrados e seu destino** (levantados por leitura do arquivo; a execução
 confirma — **12 testes** chamam `readBatch` direto, além dos de limiar):
 
 | teste | arquivo:linha | por que quebra | destino |
 |---|---|---|---|
-| `batch_threshold` | `ingest.test.ts:197` | pina `shouldSend` | **removido** (S6d) |
-| `s2_rows_threshold_semantics` | `:1534` | pina o limiar por linhas | **removido** (S6d) |
-| `ingest_once_sends_at_threshold` | `:412` | "lote cheio" | reescrito → `s6d_frontier_sends` |
-| `ingest_once_below_threshold` | `:435` | envia nada abaixo do limiar | reescrito → `s6d_no_threshold_open_turn` |
-| `db_read_batch` | `:278` | `readBatch` removida | reescrito → `s6a_turn_read_single` |
-| `db_read_batch_cursor_advances` | `:291` | idem | reescrito → `s6a_frontier_user_not_consumed` |
-| `db_read_batch_skips_nontext` | `:302` | idem | reescrito → `s6a_tail_noncontent_consumed` |
+| `batch_threshold` | `ingest.test.ts:197` | pina `shouldSend` | **removido** (S7d) |
+| `s2_rows_threshold_semantics` | `:1534` | pina o limiar por linhas | **removido** (S7d) |
+| `ingest_once_sends_at_threshold` | `:412` | "lote cheio" | reescrito → `s7d_frontier_sends` |
+| `ingest_once_below_threshold` | `:435` | envia nada abaixo do limiar | reescrito → `s7d_no_threshold_open_turn` |
+| `db_read_batch` | `:278` | `readBatch` removida | reescrito → `s7a_turn_read_single` |
+| `db_read_batch_cursor_advances` | `:291` | idem | reescrito → `s7a_frontier_user_not_consumed` |
+| `db_read_batch_skips_nontext` | `:302` | idem | reescrito → `s7a_tail_noncontent_consumed` |
 | `db_read_batch_other_session` | `:314` | idem | reescrito sobre `readTurn` |
 | `s2_offset_regression` | `:731` | `readBatch` direto | migra para `readTurn` |
-| `s2_read_error_does_not_advance` | `:762` | idem | → `s6a_read_error_no_advance` |
+| `s2_read_error_does_not_advance` | `:762` | idem | → `s7a_read_error_no_advance` |
 | `s2_poison_row_logged` | `:810` | idem | migra para `readTurn` |
 | `s2_offset_regression_realsqlite` | `:907` | idem + guarda de shape (`OFFSET`) | migra; a guarda passa a valer para a query paginada |
 | `adv_part_json_null_does_not_stick` | `:1046` | `readBatch` direto | migra para `readTurn` |
@@ -972,29 +972,29 @@ confirma — **12 testes** chamam `readBatch` direto, além dos de limiar):
 | `docs/RUNBOOK-E2E.md:54-55,136-143` | 4 casos citam "abaixo do limiar" e "23 msgs batch 20 ⇒ 20+3" |
 | `docs/DECISOES-segunda-onda.md:35-84` | §2 "batch=20 é ótimo" — emenda: o ótimo de custo continua, mas o **agrupamento** muda |
 | `docs/TRIGGER-INGESTAO.md:240` | "limiar de valor" — emenda |
-| `BACKLOG.md` | E4-S6 e sub-stories; bloco "DECIDIDO batch 20" ganha emenda |
-| `specs/e4-stories.md` | nota de emenda: S1–S5 descrevem a janela por linhas; a S6 a substitui |
+| `BACKLOG.md` | E4-S7 e sub-stories; bloco "DECIDIDO batch 20" ganha emenda |
+| `specs/e4-stories.md` | nota de emenda: S1–S5 descrevem a janela por linhas; a S7 a substitui |
 | **ADRs 007/008** | **não editados** (são registro datado). A mudança de semântica é registrada pela RFC-005 rev. 10 + emenda na E4 (ver abaixo) |
 
-**Ordem e verde intermediário.** A cadeia S6a→S6e **não** deixa `tsc`/`test`
-verdes em cada story isolada, porque `readBatch` é removida na S6a e ainda é
-importada por 12 testes até a S6e, e `turn_max_age_ms` só é repassado na S6d.
+**Ordem e verde intermediário.** A cadeia S7a→S7e **não** deixa `tsc`/`test`
+verdes em cada story isolada, porque `readBatch` é removida na S7a e ainda é
+importada por 12 testes até a S7e, e `turn_max_age_ms` só é repassado na S7d.
 Duas opções, e a spec **escolhe a primeira**:
 
-1. **S6a mantém `readBatch` como wrapper `@deprecated`** que delega a `readTurn` com
+1. **S7a mantém `readBatch` como wrapper `@deprecated`** que delega a `readTurn` com
    `maxMessages = batch_size` — os 12 testes antigos continuam compilando e
-   passando (o comportamento por linha é o mesmo), e a S6e os migra e remove o
+   passando (o comportamento por linha é o mesmo), e a S7e os migra e remove o
    wrapper. Verde em toda a cadeia.
-2. Declarar S6a–S6d atômicas e exigir verde só na S6e — pior para revisão.
+2. Declarar S7a–S7d atômicas e exigir verde só na S7e — pior para revisão.
 
-Com (1), a remoção de `readBatch` é o **último** passo da S6e, e o critério
-`rg "readBatch" src/ = 0` vale no fechamento, não na S6a.
+Com (1), a remoção de `readBatch` é o **último** passo da S7e, e o critério
+`rg "readBatch" src/ = 0` vale no fechamento, não na S7a.
 
 **Critérios de aceite:**
 
 - `bunx tsc --noEmit` limpo **em cada story**; `bun test` verde em cada story;
-  E2E verde com o comando do RUNBOOK na S6e.
-- `rg "shouldSend" src/` = **0**; `rg "readBatch" src/` = **0** (na S6e).
+  E2E verde com o comando do RUNBOOK na S7e.
+- `rg "shouldSend" src/` = **0**; `rg "readBatch" src/` = **0** (na S7e).
 - `rg "TODO\(tracer-bullet\)" src/` = **0**.
 - Nenhum doc descreve a janela de 20 linhas como comportamento atual.
 
@@ -1023,16 +1023,16 @@ Com (1), a remoção de `readBatch` é o **último** passo da S6e, e o critério
 
 | Risco | Mitigação |
 |---|---|
-| A espiada da fronteira avança o cursor e come o `user` do turno seguinte — perda silenciosa de âncora | Teste `s6a_frontier_user_not_consumed` compara o **início** da 2ª leitura com a `user` esperada, não só o fim da 1ª |
-| Cauda sem conteúdo nunca é consumida ⇒ dreno trava com `rows > 0` | `last` inclui a cauda não-conteúdo (decisão 6) + terminação por `exhausted` (decisão 12) + `s6a_tail_noncontent_consumed` |
-| Cabeçalho grande + mensagem estoura os 65.536 B do servidor | Decisão 10: cabeçalho entra no orçamento, truncado com marca acima do limite; `s6c_body_never_exceeds_64k` |
-| Turno herdado da migração sai sem pedido | Decisão 11: recuo do cursor ao abridor na migração; `s6b_migration_rewinds_to_opener` |
-| Timer dispara durante uma passada e o pedido de idade se perde | `pendingDrain` vira `Map` com o flag (S6d) + `s6d_pending_drain_keeps_age_flag` |
+| A espiada da fronteira avança o cursor e come o `user` do turno seguinte — perda silenciosa de âncora | Teste `s7a_frontier_user_not_consumed` compara o **início** da 2ª leitura com a `user` esperada, não só o fim da 1ª |
+| Cauda sem conteúdo nunca é consumida ⇒ dreno trava com `rows > 0` | `last` inclui a cauda não-conteúdo (decisão 6) + terminação por `exhausted` (decisão 12) + `s7a_tail_noncontent_consumed` |
+| Cabeçalho grande + mensagem estoura os 65.536 B do servidor | Decisão 10: cabeçalho entra no orçamento, truncado com marca acima do limite; `s7c_body_never_exceeds_64k` |
+| Turno herdado da migração sai sem pedido | Decisão 11: recuo do cursor ao abridor na migração; `s7b_migration_rewinds_to_opener` |
+| Timer dispara durante uma passada e o pedido de idade se perde | `pendingDrain` vira `Map` com o flag (S7d) + `s7d_pending_drain_keeps_age_flag` |
 | Turno grande gera explosão de chamadas `add_episode` | Cap 60 medido: 97,2% dos turnos nunca fatiam; pior turno = 5 fatias |
 | Split por bytes pica uma mensagem ao meio | Regra 4 com teste de 1 mensagem acima do teto |
 | O timer mantém o processo do host vivo | `unref()` + `dispose` + teste de `hasRef()` |
-| Dois hooks (dois workspaces) colidem no mesmo `sessionId` | Timer na closure do hook (por boot/workspace) + `s6d_timer_per_workspace` |
-| Remover o limiar deixa a cauda sem ingestão | É exatamente o que a S6d resolve; medido: 43,6% do conteúdo está no último turno |
+| Dois hooks (dois workspaces) colidem no mesmo `sessionId` | Timer na closure do hook (por boot/workspace) + `s7d_timer_per_workspace` |
+| Remover o limiar deixa a cauda sem ingestão | É exatamente o que a S7d resolve; medido: 43,6% do conteúdo está no último turno |
 | Migração de estado reingere lotes | O cursor é a defesa primária; o recuo ao abridor muda o intervalo **para maior**, e o hash `session+ids+content` difere — nada é reenviado |
 | Fixture antiga "prova" comportamento que não existe | `genMsgs` é substituída por `genTurns` com descritores; nenhuma story nova usa alternância 1:1 |
 
@@ -1041,12 +1041,12 @@ Com (1), a remoção de `readBatch` é o **último** passo da S6e, e o critério
 ## Emenda ao registro da E4
 
 A `specs/e4-stories.md` descreve, na S1–S5, um lote montado por **linhas** e um
-gatilho por **limiar**. A partir da S6 isso deixa de valer. A emenda é **registro
+gatilho por **limiar**. A partir da S7 isso deixa de valer. A emenda é **registro
 histórico**, não reescrita: quem ler a E4-S1 encontrará "lote de 20 linhas" e
-precisa do sinal de que o contrato mudou na S6, e por medição (RFC-005 §6.1), não
+precisa do sinal de que o contrato mudou na S7, e por medição (RFC-005 §6.1), não
 por preferência.
 
-A E4-S6 **não** reabre as S1–S5: elas entregaram o que prometeram (cursor por
+A E4-S7 **não** reabre as S1–S5: elas entregaram o que prometeram (cursor por
 identidade, `drainAll`, L-1/L-2/L-3, E2E). O que muda é a **unidade** do lote.
 
 **ADRs 007 e 008 não são editados.** São registro datado de decisão. O ADR-007

@@ -10,7 +10,7 @@ idempotência na migração por turnos; a rev. 5 corrige a §8 e detalha a idemp
 **especificada** (§10.1): `batch_size` conta mensagens com conteúdo, turno abre no
 primeiro `user` com conteúdo, split entre mensagens, cabeçalho completo do
 pedido, **cap default 60**. **Q8 e Q9 fechadas na rev. 10**; a derivação é a
-[`E4-S6`](../../specs/e4-s6-lote-alinhado-a-turno-stories.md) (S6a–S6e).
+[`E4-S7`](../../specs/e4-s7-lote-alinhado-a-turno-stories.md) (S7a–S7e).
 **Data:** 2026-11-13
 **Autor:** verificação empírica sobre o corpus real (`workspace`
 `kilocode-graph-plugin-b3527df0`, programa `hermes-agent`; `kilo.db` local e
@@ -960,7 +960,7 @@ Uma migração só: `strategy` versiona `lines20-v1 → turn-v1`, o cursor é
 **preservado** e `sentBatchHashes` é **limpo** na troca (não por causa de
 colisão entre as funções, mas para o arquivo não carregar 5.000 hashes mortos).
 Como o cursor é independente do agrupamento, limpar não reingere nada.
-Spec: [`specs/e4-s6`](../../specs/e4-s6-lote-alinhado-a-turno-stories.md) S6b.
+Spec: [`specs/e4-s7`](../../specs/e4-s7-lote-alinhado-a-turno-stories.md) S7b.
 
 **Q9.** ~~O que acontece com o turno aberto que nunca recebe `user` novo?~~
 **RESOLVIDA (2026-11-13): flush por idade, default 30 min.** Medido: **43,6%**
@@ -980,7 +980,7 @@ sinal que ninguém consegue demonstrar.
 O silêncio real de fim de turno é p50 **2,7 min**, p90 **16,6**, p99 140,4 — o
 p90 abaixo de 30 min é o que torna o corte prematuro raro. Antes da P5, **176 de
 599** últimos turnos (29,4%) disparam por `>=20 linhas` e deixariam de disparar.
-Spec: [`specs/e4-s6`](../../specs/e4-s6-lote-alinhado-a-turno-stories.md) S6d.
+Spec: [`specs/e4-s7`](../../specs/e4-s7-lote-alinhado-a-turno-stories.md) S7d.
 
 ---
 
@@ -1031,7 +1031,7 @@ Spec: [`specs/e4-s6`](../../specs/e4-s6-lote-alinhado-a-turno-stories.md) S6d.
 ## Histórico de revisão
 
 - **2026-11-13 — rev. 11 (revisão adversarial: números re-medidos).** Três lentes
-  adversariais sobre a spec [`E4-S6`](../../specs/e4-s6-lote-alinhado-a-turno-stories.md)
+  adversariais sobre a spec [`E4-S7`](../../specs/e4-s7-lote-alinhado-a-turno-stories.md)
   encontraram **dois números que não se reproduziam** e três furos de desenho.
   **Números:** (a) "**59,7%** dos lotes sem `user`" era **48,0%** — a definição de
   lote não estava escrita e o denominador incluía lotes vazios de forma
@@ -1050,8 +1050,8 @@ Spec: [`specs/e4-s6`](../../specs/e4-s6-lote-alinhado-a-turno-stories.md) S6d.
   (11, 12) e uma revisão da 10 (bytes, não chars; cabeçalho que estoura 64 KB).
   Spec e stories reescritas; nenhuma conclusão da P5 mudou.
 - **2026-11-13 — rev. 10 (spec derivada; Q8/Q9 fechadas).** A Parte 2 virou a
-  spec [`specs/e4-s6-lote-alinhado-a-turno-stories.md`](../../specs/e4-s6-lote-alinhado-a-turno-stories.md)
-  (S6a–S6e). **Q8**: o hash migra **junto** com a P5 (cursor preservado, hashes
+  spec [`specs/e4-s7-lote-alinhado-a-turno-stories.md`](../../specs/e4-s7-lote-alinhado-a-turno-stories.md)
+  (S7a–S7e). **Q8**: o hash migra **junto** com a P5 (cursor preservado, hashes
   limpos na troca de `strategy`). **Q9**: **flush por idade, 30 min** — decisivo
   porque `session.idle` **não aparece** nos 586.461 eventos do `kilo.db` (0
   ocorrências) e **43,6%** do conteúdo está no último turno de cada sessão.
