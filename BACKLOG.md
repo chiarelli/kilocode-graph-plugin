@@ -152,6 +152,22 @@ Convenções válidas para todas as epics:
 - [x] **E4-S4** — Limitações L-1/L-2/L-3 como critério de aceite (decisão do dono)
 - [x] **E4-S5** — Fechamento: E2E real, docs coerentes, zero marcadores
 
+### E4-S6 — Lote de ingestão alinhado a turno
+> **Fonte:** [RFC-005 rev. 10](docs/rfc/005-episodios-no-rag-e-contexto-de-lote.md)
+> (§6, §6.1, §10.1) · spec
+> [`specs/e4-s6-lote-alinhado-a-turno-stories.md`](specs/e4-s6-lote-alinhado-a-turno-stories.md).
+> **Sem tracer bullet** para a epic (nenhuma camada externa nova) e **sem
+> `TODO(tracer-bullet):`**; a S6a embute a fatia vertical mínima.
+> **Muda contrato:** `batch_size` vira teto de mensagens **com conteúdo** por
+> episódio (60); o limiar de gatilho sai; `readBatch`→`readTurn` com cursor
+> janela≠consumida; estado ganha `strategy`; entra flush por idade (30 min).
+> O memtier **não muda**; o cursor **não é tocado** (migrar não reingere).
+- [ ] **E4-S6a** — `readTurn` com `opener`/`isContinuation` (substitui `header`) + `isExhausted`: unidade de turno, contagem por conteúdo, `last` inclui a **cauda sem conteúdo** (espiada ≠ consumida); `readBatch` fica como wrapper `@deprecated` até a S6e
+- [ ] **E4-S6b** — Estado versionado (`strategy`) + hash `session+ids+content`; migração: `loadState`/`emptyState` preservam `strategy`, cursor recua ao **abridor do turno** (turno herdado) e o log da migração fica **fora** do `onReset`
+- [ ] **E4-S6c** — Split por teto de mensagens (60) e de bytes (`MAX_SLICE_BYTES = 49.152`, medido em `Buffer.byteLength`), nunca dentro de uma mensagem; `renderBody(messages, opener, isContinuation)`; cabeçalho truncado acima de 65536; repasse de config em `types.ts`/`configStateFrom`/`index.ts`/`cli.ts`
+- [ ] **E4-S6d** — Fim do limiar (`shouldSend` removido) + flush por idade de 30 min: matriz `drainAll`×`closedByAge`, timer na closure do hook (por workspace), `pendingDrain` como `Map` com flag de idade, clamp de 7 dias em `turn_max_age_ms`
+- [ ] **E4-S6e** — Fechamento: E2E, fixture realista (`genTurns` com descritores, `genMsgs` 1:1 invalidada), tabela de superfície (16 pontos), 12 testes de `readBatch` direto migrados, remoção final do wrapper, docs, zero marcadores
+
       **DECIDIDO (2026-10-15):** batch por **VALOR de config** (não por mensagem);
       `reference_time` = **mensagem mais atual do batch**.
       **MEDIDO:** batch=20 custa **10 s** vs **1.405 s** do batch=1 para qualidade

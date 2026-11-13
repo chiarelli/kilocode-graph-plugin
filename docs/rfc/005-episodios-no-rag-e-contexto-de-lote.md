@@ -1,7 +1,7 @@
 # RFC-005 — Episódios no RAG injetado e contexto do lote de ingestão
 
-**Status:** **aberto — Parte 1 e o desenho da Parte 2 decididos; implementação da
-Parte 2 pendente.**
+**Status:** **aberto — Parte 1 implementada; Parte 2 especificada e revisada
+(rev. 11); implementação da Parte 2 pendente.**
 A §5.3 (texto de expansão + teto `INSTRUCTION_MAX_CHARS` 1000→1200) foi aprovada
 pelo dono em 2026-11-13 e está em `src/hooks/system.ts`. Na Parte 2, o dono fixou
 a intenção (**memória de projeto, não de sessão**) e apontou o risco de
@@ -9,8 +9,8 @@ idempotência na migração por turnos; a rev. 5 corrige a §8 e detalha a idemp
 **P6 rebaixada** (a janela de 10 é do projeto e isso é desejado). A P5 está
 **especificada** (§10.1): `batch_size` conta mensagens com conteúdo, turno abre no
 primeiro `user` com conteúdo, split entre mensagens, cabeçalho completo do
-pedido, **cap default 60**. Nenhuma epic reservada; falta a spec de
-implementação.
+pedido, **cap default 60**. **Q8 e Q9 fechadas na rev. 10**; a derivação é a
+[`E4-S6`](../../specs/e4-s6-lote-alinhado-a-turno-stories.md) (S6a–S6e).
 **Data:** 2026-11-13
 **Autor:** verificação empírica sobre o corpus real (`workspace`
 `kilocode-graph-plugin-b3527df0`, programa `hermes-agent`; `kilo.db` local e
@@ -59,9 +59,9 @@ Duas perguntas, duas respostas curtas, ambas **medidas**, não estimadas:
    em até **21 episódios** (58,7% dos 247 âncoras; média 3,53), o âncora tem
    mediana de **24 min** (p90 93 min; **21% acima de 1h**) e adiciona
    **+2,62 MB**, que é **57%** do volume atual do corpus. A correção que ataca a
-   causa é **lote alinhado a turno**: 0,3% dos episódios ficam sem `user`
-   (contra 59,7%), *sem* duplicação, *sem* staleness e **−23,3% de episódios**
-   para o extrator (2.070 → 1.588 no banco inteiro).
+   causa é **lote alinhado a turno**: **0,1%** dos episódios ficam sem `user`
+   (contra **48,0%**), *sem* duplicação, *sem* staleness e **−23,6% de episódios**
+   para o extrator (2.088 → 1.595 no banco inteiro).
 
 Nenhuma das duas propostas do pedido deve ser implementada **como escrita**. As
 §§5 e §10 trazem as opções com custo; a §11 lista o que falta decidir.
@@ -625,13 +625,21 @@ o corpus A da rev. 3):
 
 | Estratégia | Episódios | sem `user` | bytes p50 | p90 | p99 | máx | >64 KB |
 |---|---|---|---|---|---|---|---|
-| A) janela de 20 linhas (hoje) | **2.070** | 59,7% | 2.332 | 11.064 | 22.066 | 43.206 | 0 |
-| B) alinhado a turno | **1.588** | **0,3%** (4 de 1.592) | 3.691 | 13.413 | 26.062 | 37.317 | 0 |
+| A) janela de 20 linhas (hoje) | **2.088** | **48,0%** | 2.358 | 11.064 | 22.273 | 43.206 | 0 |
+| B) alinhado a turno (cap 60) | **1.595** | **0,1%** (1 de 1.595) | 4.388 | 13.235 | 22.273 | 35.366 | 0 |
 
-Ganhos: **−23,3% de episódios** (menos chamadas `add_episode`), 0,3% sem `user`,
+Ganhos: **−23,6% de episódios** (menos chamadas `add_episode`), 0,1% sem `user`,
 **zero duplicação de âncora**, **zero staleness** (o `user` é o primeiro item por
-construção), e o corpo continua abaixo de 64 KB. O 0,3% são 4 sessões que
-começam sem `user` — não há o que alinhar.
+construção), e o corpo continua abaixo de 64 KB. O 0,1% é **1** sessão que começa
+sem `user` — não há o que alinhar.
+
+> **Definição de "lote" (fixada, porque muda o número).** Lote = janela de **20
+> linhas** consecutivas a partir do cursor, avançando de 20 em 20, contando só as
+> **enviáveis** (≥1 mensagem com conteúdo) — a semântica de `readBatch` com
+> `batch_size = 20`. Uma versão anterior desta tabela usou 2.070 lotes e **59,7%
+> sem `user`**: aquele número **não se reproduz** sob esta definição e vinha de
+> contar também lotes vazios no denominador de outra forma. Os valores acima são
+> os re-medidos em 2026-11-13 (snapshot: 37.153 linhas, 602 sessões).
 
 Custo/risco a tratar na spec, não escondido aqui:
 
@@ -659,8 +667,8 @@ Custo/risco a tratar na spec, não escondido aqui:
   explícita.
 - **Idempotência — ver §10.2.** O cursor é a defesa primária e **não** muda com
   a estratégia: migrar não reingere nada. O `batchHash` é defesa secundária e
-  **precisa** ser fortalecido sob turnos (medido: 108 lotes afetados por colisão,
-  maior grupo 66).
+  **precisa** ser fortalecido sob turnos (medido: 42 episódios afetados por
+  colisão, maior grupo 4, 16 de 19 grupos cross-session).
 
 ### 10.1 [DECIDIDO em 2026-11-13] Especificação do lote alinhado a turno
 
@@ -727,18 +735,26 @@ Decisões do dono nesta data, todas com medição de apoio (§6.1, §10.3):
   O pior turno gera 5 fatias; sem repetir o cabeçalho em todas, as fatias 2+ não
   têm o pedido do turno. Custo já medido em §10.3 (+1.013 KB no total).
 
-**Efeito medido (banco inteiro, 1.525 turnos com conteúdo):**
+**Efeito medido (banco inteiro, 1.535 turnos com conteúdo, 2.088 episódios hoje):**
 
-| cap | turnos fatiados | episódios | vs. hoje (2.070) | continuações |
+| cap | turnos fatiados | episódios | redução vs. hoje | continuações |
 |---|---|---|---|---|
-| 20 | 132 (8,7%) | 1.850 | −10,6% | 325 (17,6%) |
-| 40 | 72 (4,7%) | 1.641 | −20,7% | 116 (7,1%) |
-| **60** | **43 (2,8%)** | **1.585** | **−23,4%** | **60 (3,8%)** |
+| 20 | 133 (8,7%) | 1.861 | −10,9% | 326 (17,5%) |
+| 40 | 72 (4,7%) | 1.651 | −20,9% | 116 (7,0%) |
+| **60** | **43 (2,8%)** | **1.595** | **−23,6%** | **60 (3,8%)** |
 
 Com cap 60, **97,2% dos turnos nunca são fatiados**; o pior turno (261
 mensagens) gera 5 fatias. O cabeçalho completo custa **+1.013 KB** no total
 (contra os 2,62 MB do prepend rejeitado na §9) e o corpo máximo fica em
-**20.229 bytes**, muito abaixo de `MAX_INGEST_BODY_BYTES = 64 KB`.
+**35.366 bytes**, abaixo de `MAX_INGEST_BODY_BYTES = 64 KB` (o teto de fatia de
+48 KB nunca chega a cortar neste corpus).
+
+> **Correção de medição (2026-11-13).** A versão anterior desta tabela dizia
+> 1.525 turnos e `−10,6% / −20,7% / −23,4%` contra uma base de **2.070**
+> episódios. A base de 2.070 vinha da definição de lote que **não** batia com a
+> semântica do código (janelas enviáveis de 20 linhas = **2.088**), e o corpo
+> máximo de 20.229 B não incluía o cabeçalho em todas as fatias. Os valores acima
+> são re-medidos sob a definição única.
 
 **Testes que a P5 invalida (levantados por leitura do código, não por execução):**
 
@@ -792,17 +808,27 @@ reingestão de lote já enviado.**
 **O que está fraco de fato (e já está fraco hoje):** colisão do hash sob turnos.
 Contagem sobre lotes **enviáveis**:
 
-| chave | lotes | grupos colididos | lotes afetados | maior grupo |
+| chave | episódios | grupos colididos | episódios afetados | maior grupo |
 |---|---|---|---|---|
-| conteúdo, 20 linhas (hoje) | 2.070 | 14 | 32 | 4 |
-| **conteúdo, turno** | 1.588 | 20 | **108** | **66** |
-| sessão + ids de borda, turno | 1.588 | **0** | 0 | 0 |
-| sessão + todos os ids, turno | 1.588 | **0** | 0 | 0 |
+| conteúdo só, 20 linhas (hoje) | 2.088 | 14 | 32 | 4 |
+| **conteúdo só, turno (cap 60)** | 1.595 | **19** | **42 (2,6%)** | **4** |
+| sessão + ids de borda, turno | 1.595 | **0** | 0 | 0 |
+| sessão + todos os ids, turno | 1.595 | **0** | 0 | 0 |
 
-O grupo de 66 é `assistant: [session compacted]` — 66 turnos com corpo idêntico
-de 19 chars. Com hash só de conteúdo, **65 seriam pulados em silêncio** (perda,
-não duplicação — o modo de falha é o inverso do que se teme). Outras colisões
-reais são sessões **forkadas** com as mesmas mensagens.
+Com hash só de conteúdo, **41 dos 42 episódios colididos seriam pulados em
+silêncio** (perda, não duplicação — o modo de falha é o inverso do que se teme).
+Os grupos são **conversas curtas repetidas** ("Responda APENAS: OK", "diga OK",
+"Pode commitar"), e **16 dos 19 grupos são cross-session** — exatamente o que o
+`sessionId` na chave elimina.
+
+> **Correção de medição (2026-11-13).** Uma versão anterior desta tabela dizia
+> **108 lotes afetados, 20 grupos, maior grupo 66** (`assistant: [session
+> compacted]`). Aquele número foi obtido tratando `assistant` em
+> `mode: "compaction"` como **abridor de turno** — definição que a P5 **não** usa
+> (o turno abre no primeiro `user` **com conteúdo**). Sob a definição oficial os
+> afetados são **42** e o maior grupo é **4**. A conclusão não muda (o hash de
+> conteúdo perde episódios em silêncio e `session+ids` elimina a colisão), mas o
+> problema é **2,6× menor** do que se registrou.
 
 **Plano, em ordem de custo:**
 
@@ -928,20 +954,33 @@ resolve a âncora no próprio lote **sem** P6.
 default **60**, com split entre mensagens e cabeçalho completo do `user` do
 turno. Especificação na §10.1; justificativa em §10.3.
 
-**Q8 (nova, 2026-11-13).** Migrar o hash para `session+ids+content` (§10.2) antes
-ou depois da P5? Antes é mais seguro (a chave nova já nasce correta e o campo
-`strategy` versiona a transição); depois é menos código em voo. Em ambos os
-casos, o cursor não é tocado.
+**Q8.** ~~Migrar o hash para `session+ids+content` (§10.2) antes ou depois da
+P5?~~ **RESOLVIDA (2026-11-13): junto com a P5, na mesma story de estado.**
+Uma migração só: `strategy` versiona `lines20-v1 → turn-v1`, o cursor é
+**preservado** e `sentBatchHashes` é **limpo** na troca (não por causa de
+colisão entre as funções, mas para o arquivo não carregar 5.000 hashes mortos).
+Como o cursor é independente do agrupamento, limpar não reingere nada.
+Spec: [`specs/e4-s6`](../../specs/e4-s6-lote-alinhado-a-turno-stories.md) S6b.
 
-**Q9 (nova, 2026-11-13).** O que acontece com um turno **grotescamente longo**
-quando a sessão fica idle no meio dele? Com o portão removido (regra 6a), um
-turno de 261 mensagens que ainda está em andamento e tem 60+ acumuladas dispara
-por cap, fecha a fatia e continua no próximo evento — correto. Mas se o turno
-tem **menos** de 60 e não há `user` novo, o lote espera `session.idle`. Se a
-sessão nunca ficar idle (usuário deixa a janela aberta), esse turno fica em
-memória indefinidamente. Opções: (a) aceitar (é o comportamento do ADR-007 hoje);
-(b) adicionar um limite por tempo/idade como gatilho. Não medido; fica para a
-spec de implementação.
+**Q9.** ~~O que acontece com o turno aberto que nunca recebe `user` novo?~~
+**RESOLVIDA (2026-11-13): flush por idade, default 30 min.** Medido: **43,6%**
+de todo o conteúdo do corpus está no **último turno** de cada sessão (599
+turnos), e **96,7%** desses têm <60 mensagens de conteúdo — não saem por teto.
+O achado que decide: **`session.idle` não é observável no `kilo.db`** — 0
+ocorrências em **586.461** eventos persistidos (`event.type`), embora
+o SDK o defina e o `TRIGGER-INGESTAO` tenha medido 1. Depender dele é apostar num
+sinal que ninguém consegue demonstrar.
+
+| flush | turnos fechados cedo (não-finais) |
+|---|---|
+| 15 min | 103 (**11,1%**) |
+| **30 min** | **41 (4,4%)** |
+| 60 min | 21 (2,3%), mas até 1 h de cauda |
+
+O silêncio real de fim de turno é p50 **2,7 min**, p90 **16,6**, p99 140,4 — o
+p90 abaixo de 30 min é o que torna o corte prematuro raro. Antes da P5, **176 de
+599** últimos turnos (29,4%) disparam por `>=20 linhas` e deixariam de disparar.
+Spec: [`specs/e4-s6`](../../specs/e4-s6-lote-alinhado-a-turno-stories.md) S6d.
 
 ---
 
@@ -991,6 +1030,36 @@ spec de implementação.
 
 ## Histórico de revisão
 
+- **2026-11-13 — rev. 11 (revisão adversarial: números re-medidos).** Três lentes
+  adversariais sobre a spec [`E4-S6`](../../specs/e4-s6-lote-alinhado-a-turno-stories.md)
+  encontraram **dois números que não se reproduziam** e três furos de desenho.
+  **Números:** (a) "**59,7%** dos lotes sem `user`" era **48,0%** — a definição de
+  lote não estava escrita e o denominador incluía lotes vazios de forma
+  inconsistente; (b) o hash "**108 episódios / maior grupo 66**" só se reproduzia
+  tratando `assistant` em `mode: "compaction"` como **abridor de turno**, o que a
+  P5 **não** faz — sob a definição oficial são **42 episódios / 19 grupos / maior
+  grupo 4**, e **16 dos 19 grupos são cross-session**. Também corrigidos: turnos
+  partidos 37,1% → **42,0%** (p99 14, máx **24**), base de episódios 2.070 →
+  **2.088**, cap 60 → **1.595** episódios (**−23,6%**), e um **erro de sinal** na
+  tabela de caps (mostrava redução onde o cálculo era aumento). **Desenho:** o
+  `last` da decisão 6 (só conteúdo) criava **deadlock** com cauda só-de-tool
+  (`messages: []`, `last: null`, `rows > 0` para sempre) — passa a incluir a cauda;
+  o teto e a fronteira coincidindo faziam `more` **mentir** — a fronteira vence; o
+  turno **herdado** da migração saía sem pedido — o cursor **recua ao abridor**;
+  e `closed`×`more` ganhou as **3 combinações válidas**. Duas decisões novas
+  (11, 12) e uma revisão da 10 (bytes, não chars; cabeçalho que estoura 64 KB).
+  Spec e stories reescritas; nenhuma conclusão da P5 mudou.
+- **2026-11-13 — rev. 10 (spec derivada; Q8/Q9 fechadas).** A Parte 2 virou a
+  spec [`specs/e4-s6-lote-alinhado-a-turno-stories.md`](../../specs/e4-s6-lote-alinhado-a-turno-stories.md)
+  (S6a–S6e). **Q8**: o hash migra **junto** com a P5 (cursor preservado, hashes
+  limpos na troca de `strategy`). **Q9**: **flush por idade, 30 min** — decisivo
+  porque `session.idle` **não aparece** nos 586.461 eventos do `kilo.db` (0
+  ocorrências) e **43,6%** do conteúdo está no último turno de cada sessão.
+  Medições novas: corpo do episódio (cap 60 + cabeçalho) p50 **4.309** bytes, máx
+  **35.366**, **0** acima de 64 KB; teto de 48 KB nunca chega a cortar; custo de
+  releitura **9,9× hoje → 55,4×** com turno (**5,58×**), mas **10–248 linhas por
+  evento** (sub-milissegundo) rejeita o cache em memória; fixture 1:1 `genMsgs`
+  invalidada (mundo irreal de 32 turnos em 63 msgs).
 - **2026-11-13 — rev. 9 (semântica de `batch_size`).** Corrigida uma imprecisão da
   rev. 8: `batch_size` **não deixa de existir** — muda de significado, de
   "quantas linhas ler da sessão" para **"teto de mensagens com conteúdo por
@@ -1046,7 +1115,7 @@ spec de implementação.
   (não 0,1%), e o eixo do split é **linhas** (27,5% dos turnos > 20), não
   mensagens renderizadas (13,0% era corpus A). Nova seção sobre idempotência (hoje §10.2):
   o cursor — não o hash — é a defesa primária e não muda com a estratégia, logo
-  **migrar não reingere nada**; o hash sob turnos tem 108 lotes afetados (maior
+  **migrar não reingere nada**; o hash sob turnos tem 42 episódios afetados (maior
   grupo 66, `[session compacted]`) e deve ser reforçado para
   `session+ids+content` (0 colisões). Q6 resolvida; Q7/Q8 abertas.
 - **2026-11-13 — rev. 4 (decisão).** **Parte 1 aprovada e implementada.** O dono

@@ -16,6 +16,22 @@ marcados.
 
 **Ordem de execução:** S1 → S2 → S3 → S4 → S5 (cadeia linear).
 
+> **Emenda 2026-11-13 (RFC-005 rev. 10) — o contrato do lote mudou na
+> [E4-S6](e4-s6-lote-alinhado-a-turno-stories.md).** As S1–S5 entregaram o que
+> prometeram (cursor por identidade, `drainAll`, L-1/L-2/L-3, E2E) e **não são
+> reabertas**. O que muda é a **unidade** do lote, por medição e não por
+> preferência: `batch_size` conta **linhas** de `message`, e só **39,8%** das
+> linhas têm conteúdo — uma janela de 20 linhas rende ~2 mensagens, **48,0%** dos
+> lotes saem sem `user` e **69,2%** começam no meio de um turno. A S6 substitui a
+> janela por linhas por **lote alinhado a turno**: `batch_size` vira **teto de
+> mensagens com conteúdo por episódio** (default **60**), o limiar de gatilho
+> (`shouldSend`) **sai**, `readBatch` vira `readTurn` (cursor janela≠consumida) e
+> entra flush por idade (30 min), porque `session.idle` **não aparece** nos
+> 586.461 eventos do `kilo.db`. Tudo o que as S1–S5 dizem sobre **cursor**,
+> **idempotência** (ADR-008) e **`drainAll`** continua válido; o que elas dizem
+> sobre **tamanho** e **limiar** está superado. Spec da S6:
+> [`e4-s6-lote-alinhado-a-turno-stories.md`](e4-s6-lote-alinhado-a-turno-stories.md).
+
 **Depende de:** E1 (config/logger/cliente) · E2 (o plugin já boota e resolve
 workspace). **Não** depende de E3a/E3b/E3c.
 
