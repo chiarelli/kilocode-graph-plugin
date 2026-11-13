@@ -499,12 +499,12 @@ redescobertas no meio do loop.
   "nenhum session_id informado" foi deletado. `coerceEpoch` é exportada e usada
   nos DOIS caminhos (ids e listagem). Resultado medido:
   - `npm test` **809 testes, 778 pass, 31 skip, 0 fail** (baseline 748/717/31;
-    delta `pass` = **+61**: 61 testes a mais no total — 57 **novos** + 4
-    **migrados renomeados** (`cli_ingest_multi_oldest_first`,
-    `_mixed_aborts_all`, `_unknown_aborts_all`, `_prefix_aborts_all`); além
-    deles, 4 migrações **em lugar** mantêm o nome e mudam a asserção
-    (`parseArgs_ingest_single`/`_multi`/`_all` e `cli_ingest_rejected_writes_
-    no_state`). Skips não contam como pass).
+    delta `pass` = **+61**: 65 nomes de teste entraram e 4 saíram (renomeados),
+    líquido **+61**. Desses 65: **61 são novos** e **4 são migrados renomeados**
+    (`cli_ingest_multi_oldest_first`, `_mixed_aborts_all`, `_unknown_aborts_all`,
+    `_prefix_aborts_all`). Além deles, **4 migrações em lugar** mantêm o nome e
+    mudam a asserção (`parseArgs_ingest_single`/`_multi`/`_all` e
+    `cli_ingest_rejected_writes_no_state`). Skips não contam como pass.
   - `bun run typecheck` limpo; `rg "TODO\(tracer-bullet\)" src/` vazio.
   - Greps de conclusão: `listWorkspaceSessions`/`sessionBelongsToWorkspace`/
     `recusadas`/`nenhum session_id informado` em `src/cli.ts` → 0;
