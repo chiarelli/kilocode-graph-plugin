@@ -10,7 +10,7 @@ forma e contratos. O que existe hoje em `src/` é `index.ts`, `config.ts`,
 `provision.ts`, `client.ts`, `workspace.ts`, `logger.ts`, `types.ts`,
 `hooks/{messages,system,collect,ingest}.ts`, `inject/{memory,code,budget,uuid}.ts`,
 `index/{runner,collector,edges,manifest,trigger}.ts`,
-`ingest/{db,batch,state,routine}.ts` e `mcp/{register,kilo-config}.ts`.
+`ingest/{db,batch,state,routine,targets}.ts` e `mcp/{register,kilo-config}.ts`.
 
 ```
 src/
@@ -31,6 +31,7 @@ src/
 │   ├── db.ts             # localiza o kilo.db; lê message+part; cursor (ts,id)
 │   ├── batch.ts          # lote, hash djb2, reference_time, limiar
 │   ├── state.ts          # .kilo/graph-ingest.json (hashes + cursor; atômico)
+│   ├── targets.ts        # ⬅ NOVO (E4-S6) — seleção + resolução tudo-ou-nada e ordem dos alvos do CLI
 │   └── routine.ts        # a rotina única: lê, decide, envia; trava por sessão
 ├── index/                # (E3a) — o COLETOR (chamado pelo CLI)
 │   ├── runner.ts         # spawn do rust_indexer; JSONL; pause/resume
@@ -100,6 +101,15 @@ installHooks({ repoRoot, cliPath, git, io? }): InstallHooksResult  // idempotent
 // O boot o spawna em `auto` (destacado) — o plugin NÃO coleta (E3a-S6 §1b).
 parseArgs(argv): CliArgs | { error }   // --workspace obrigatório
 runCli(args, deps?): Promise<number>   // exit code; nunca lança
+// Ingestão manual (E4-S6) — seletores MUTUAMENTE EXCLUSIVOS, ordem sempre
+// `time_created ASC` (desempate `id`):
+//   --ingest <id> [<id> ...] | --ingest recent[~N] | --ingest --all
+// `recent` ≡ `recent~1`; `N` é o TOTAL (recent~3 = as 3 mais recentes);
+// `recent~0` é erro; N acima do disponível faz clamp com aviso no stdout.
+// `CliArgs.ingest` é a união discriminada dos três seletores (ids|recent|all).
+// A resolução (`ingest/targets.ts`) é TUDO-OU-NADA: qualquer id inexistente/
+// de outro workspace, ou nenhum alvo, ⇒ exit 2 sem chamar `runIngest` e sem
+// tocar o estado.
 ```
 
 ### `hooks/collect.ts` (E3a — implementado)
@@ -230,6 +240,15 @@ ingestOnce(rt, backend, sessionId, drainAll?): IngestOutcome
 runIngest(rt, backend, sessionId, drainAll?)          // trava por sessão; nunca lança
 //   `drainAll=false` (message.updated): respeita o limiar.
 //   `drainAll=true`  (session.idle):    drena tudo + o resto (pendentes==0).
+
+// targets.ts — seleção e resolução (E4-S6).
+//   A seleção do CLI vira `{ kind:"ids" | "recent" | "all" }` (união
+//   discriminada) e é resolvida numa lista ORDENADA de sessões elegíveis, ou
+//   num conjunto completo de erros:
+//     { ok:true, targets, notes } | { ok:false, errors }
+//   Dedupe por `Set` ANTES de validar; erros agregados na ordem do argv.
+//   `recent` = slice(-count) sobre a listagem ascendente; clamp vira `note`.
+//   NUNCA lê/escreve `.kilo/graph-ingest.json`. Nunca lança.
 
 // hooks/ingest.ts
 function ingestHook(rt): { event, dispose }

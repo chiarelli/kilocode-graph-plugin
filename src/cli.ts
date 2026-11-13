@@ -8,17 +8,28 @@
  *   node src/cli.ts --workspace <repo-root> --mode auto [--source post-commit]
  *
  * Além da coleta, o CLI ingere sessões do Kilo sob demanda (dreno completo,
- * como o `session.idle`) — uma ou mais, ou todas as do workspace:
+ * como o `session.idle`). Os três seletores são **mutuamente exclusivos**
+ * (E4-S6) e a ingestão é sempre da **mais antiga para a mais nova**:
  *
- *   node src/cli.ts --workspace <repo-root> --ingest <session_id> [--ingest <id2> ...]
- *   node src/cli.ts --workspace <repo-root> --ingest --all
+ *   node src/cli.ts --workspace <root> --ingest <id> [<id> ...]   # lista por espaço
+ *   node src/cli.ts --workspace <root> --ingest recent[~N]        # N = TOTAL de sessões
+ *   node src/cli.ts --workspace <root> --ingest --all             # todas do workspace
  *
- * A ingestão manual é **confinada ao workspace**: a sessão só é ingerida quando
- * algum dos seus vínculos no `kilo.db` (`project.worktree`,
- * `session.directory`, worktrees secundárias) está **dentro** de `--workspace`
- * (`sessionBelongsToWorkspace`, fail-closed — sessão inexistente/banco ilegível
- * ⇒ recusa, exit 2). Sem isso, passar um `session_id` qualquer ingeriria memórias
- * de OUTRO workspace no grafo/memória deste (vazamento cruzado).
+ * `recent` ≡ `recent~1` (a mais nova); `recent~3` são as 3 mais recentes no
+ * total; `recent~N` acima do disponível faz clamp com aviso (stdout, exit 0) e
+ * `recent~0` é erro de parse. A ordem é `time_created ASC` (desempate `id`) em
+ * qualquer seletor — o argv não a altera, só a ordem dos erros.
+ *
+ * A resolução é **tudo-ou-nada** (`resolveIngestTargets`): qualquer id
+ * inexistente/de outro workspace, ou nenhum alvo, aborta com exit 2 antes de
+ * qualquer efeito — zero chamadas a `runIngest`, zero escrita de estado e
+ * nenhuma linha de sucesso/resumo. A ingestão manual é **confinada ao
+ * workspace**: a sessão só é ingerida quando algum dos seus vínculos no
+ * `kilo.db` (`project.worktree`, `session.directory`, worktrees secundárias)
+ * está **dentro** de `--workspace` (`scopeBelongsToWorkspace`, fail-closed —
+ * sessão inexistente/banco ilegível ⇒ recusa, exit 2). Sem isso, passar um
+ * `session_id` qualquer ingeriria memórias de OUTRO workspace no
+ * grafo/memória deste (vazamento cruzado).
  *
  * Resolve, a partir do `--workspace` explícito (§2): a config (§7, via
  * `graph-config.json` persistido + env + arquivo), o nome do workspace
@@ -420,8 +431,8 @@ async function runIngestSessions(
     let lastJob: string | undefined;
     // `drainAll = true`: o resto (< `batch_size`) também sai — igual ao
     // `session.idle`. A rotina nunca lança (falha vira log) e devolve as
-    // passadas (para o resumo no console). Sem recusa por item: a validação já
-    // foi toda feita acima (`recusadas` não existe mais).
+    // passadas (para o resumo no console). Sem recusa por item: a validação
+    // já foi toda feita acima, antes de qualquer efeito.
     for (const sessionId of targetIds) {
       const outcomes: IngestOutcome[] = await runFn(rt, backend, sessionId, true);
       drained += 1;

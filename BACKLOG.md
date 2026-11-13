@@ -166,7 +166,7 @@ Convenções válidas para todas as epics:
         `--*`, `recent[~N]`, exclusividade, erros de token)
       - [x] **E4-S6b** — resolução/validação em `src/ingest/targets.ts` +
         `SessionScope.timeCreated` + comparador único; guarda sai do laço
-      - [ ] **E4-S6c** — fechamento: docs (`src/cli.ts` header, `README`,
+      - [x] **E4-S6c** — fechamento: docs (`src/cli.ts` header, `README`,
         `src/README`, `ARCHITECTURE` §`ingest/`), typecheck, suite, zero marcadores
 
       **DECIDIDO (2026-10-15):** batch por **VALOR de config** (não por mensagem);
@@ -490,6 +490,31 @@ redescobertas no meio do loop.
 ## Histórico de revisão
 
 > Registro append-only das decisões de escopo. Não editar entradas antigas.
+
+- **2026-11-13 — E4-S6 fechada (S6a–S6c):** `--ingest` ganhou lista por espaço
+  e `recent[~N]` (`N` = TOTAL; `recent~0` é erro), seletores mutuamente
+  exclusivos, resolução **tudo-ou-nada** em `src/ingest/targets.ts` e ordem
+  sempre `time_created ASC` (desempate `id`) via `compareSessionsOldestFirst`.
+  A guarda por item e o contador `recusadas` saíram do laço; o ramo morto
+  "nenhum session_id informado" foi deletado. `coerceEpoch` é exportada e usada
+  nos DOIS caminhos (ids e listagem). Resultado medido:
+  - `npm test` **809 testes, 778 pass, 31 skip, 0 fail** (baseline 748/717/31;
+    delta `pass` = **+61**: 61 testes a mais no total — 57 **novos** + 4
+    **migrados renomeados** (`cli_ingest_multi_oldest_first`,
+    `_mixed_aborts_all`, `_unknown_aborts_all`, `_prefix_aborts_all`); além
+    deles, 4 migrações **em lugar** mantêm o nome e mudam a asserção
+    (`parseArgs_ingest_single`/`_multi`/`_all` e `cli_ingest_rejected_writes_
+    no_state`). Skips não contam como pass).
+  - `bun run typecheck` limpo; `rg "TODO\(tracer-bullet\)" src/` vazio.
+  - Greps de conclusão: `listWorkspaceSessions`/`sessionBelongsToWorkspace`/
+    `recusadas`/`nenhum session_id informado` em `src/cli.ts` → 0;
+    `export function coerceEpoch` em `db.ts` → 1; `compareSessionsOldestFirst`
+    em exatamente 2 arquivos (`db.ts`, `targets.ts`); nenhum token descartado
+    em silêncio (`--ingest=<valor>` é erro explícito).
+  - `git diff` de `src/ingest/{batch,state,routine}.ts` e de `tests/e2e/` → vazio.
+  - Reviews adversariais: G1 no boundary (3 perfis) **+** review próprio da S6b
+    (3 perfis); G2 inline com os greps do critério de conclusão. Achados
+    resolvidos ou refutados no corpo dos commits `3638cf4` e `a44084d`.
 
 - **2026-11-04 — E9 fechada (S1–S5):** a instrução passou a citar só parâmetro
   executável e a 8ª tool; o bloco emite um `[ep=…]` por episódio (sem `+N`);
