@@ -152,7 +152,7 @@ test("e2e: registro implícito do MCP + 8 tools reais listáveis/chamáveis", {
 
     const { client, registered } = spyMcp();
     const hooks = await pluginModule.server(
-      { directory: dir, worktree: null, client },
+      { project: { worktree: dir }, client },
       {
         daemon: {
           url: MEMTIER_URL,
@@ -457,7 +457,7 @@ test("e2e: mcp.memtier definido no kilo.jsonc ⇒ plugin NÃO registra (FR-602)"
     assert.match(workspaceName(dir), new RegExp(`^${WS}-[0-9a-f]{8}$`));
     const { client, registered } = spyMcp();
     const hooks = await pluginModule.server(
-      { directory: dir, worktree: null, client },
+      { project: { worktree: dir }, client },
       { mcp: { enabled: true, name: "memtier" }, debug: true },
     );
     await hooks.dispose?.();

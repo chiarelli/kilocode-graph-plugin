@@ -90,7 +90,7 @@ test("e2e: plugin boota com inject.enabled e injeta bloco de memória no turno",
     assert.match(workspaceName(dir), /^alfa-[0-9a-f]{8}$/);
 
     const hooks = await pluginModule.server(
-      { directory: dir, worktree: null },
+      { project: { worktree: dir } },
       {
         daemon: {
           url: MEMTIER_URL,

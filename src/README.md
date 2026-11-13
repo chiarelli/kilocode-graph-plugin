@@ -290,9 +290,19 @@ saneamento *lossy* (símbolos/espaços) ou truncamento (basename >64). Determin�
 
 ### Escopo por workspace no boot (implementado)
 
-O diretório do workspace vem do **runtime do Kilo** (`ctx.worktree` >
-`ctx.directory` > cwd) e é a fonte de escopo mesmo com o plugin instalado
-globalmente:
+O diretório do workspace vem de **`ctx.project.worktree`** — a raiz do
+**projeto** no runtime do Kilo — e é a fonte de escopo mesmo com o plugin
+instalado globalmente. **Não há fallback**: `ctx.directory` e `ctx.worktree`
+(diretório da SESSÃO) não são lidos. Se `ctx.project.worktree` faltar ou for
+inválido, o boot lança `WorkspaceRootError` e o plugin não registra hooks.
+
+> **Por que estrito.** Antes o nome derivava do diretório da sessão. Cada
+> subpasta e cada worktree de sessão virava um workspace memtier novo
+> (`<stem>-<sha1 do caminho>`) e, com `KILOCODE_GRAPH_MANAGER_TOKEN` no
+> ambiente, o provisionamento criava esse workspace no plano de controle.
+> Ancorar no projeto elimina a duplicação na origem.
+
+Com o `dir` do projeto:
 
 - o `.kilo/graph-plugin.json` do workspace é lido **desse** diretório
   (`loadConfig(options, dir)`), nunca de `process.cwd()` — que num plugin global

@@ -65,7 +65,7 @@ test("e2e: plugin boota num workspace real, resolve nome e loga health ok", { sk
 
   const before = readLog(LOG_PATH).length;
   const hooks = await pluginModule.server(
-    { directory: dir, worktree: null },
+    { project: { worktree: dir } },
     {
       // Config real do workspace: aponta o token_file e a URL do memtier.
       daemon: { url: MEMTIER_URL, token_file: tokenFile, health_timeout_ms: 3000 },

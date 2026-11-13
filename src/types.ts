@@ -190,11 +190,21 @@ export interface IndexerEvent {
 
 /**
  * Contexto mínimo do plugin que a fundação consome. Estruturalmente compatível
- * com o `PluginInput` do SDK (que traz `client`, `directory`, `worktree`).
+ * com o `PluginInput` do SDK.
+ *
+ * A identidade do workspace vem de **`project.worktree`** (`ctx.project.worktree`)
+ * — a âncora estável do PROJETO no runtime do Kilo. `project` é o único campo
+ * usado para resolver o diretório; `directory` e `worktree` existem só por
+ * compatibilidade estrutural com o SDK e NÃO são lidos (havia fallback por eles,
+ * e ele criava um workspace memtier por subpasta/worktree de sessão).
  */
 export interface PluginCtx {
   client?: unknown;
+  /** Raiz do projeto no runtime. Fonte ÚNICA do diretório do workspace. */
+  project?: { worktree?: string | null } | null;
+  /** Não usado na resolução do workspace (compatibilidade com o SDK). */
   directory?: string | null;
+  /** Não usado na resolução do workspace (compatibilidade com o SDK). */
   worktree?: string | null;
 }
 

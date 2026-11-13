@@ -121,7 +121,7 @@ test("e2e: código indexado ⇒ bloco graph-code no turno com o caminho real", {
     // o boot PINA a identidade via `daemon.workspace`.
     assert.match(workspaceName(dir), new RegExp(`^${WS}-[0-9a-f]{8}$`));
     const hooks = await pluginModule.server(
-      { directory: dir, worktree: null },
+      { project: { worktree: dir } },
       {
         daemon: {
           url: MEMTIER_URL,

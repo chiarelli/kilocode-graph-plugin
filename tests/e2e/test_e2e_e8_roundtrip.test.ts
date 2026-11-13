@@ -81,7 +81,7 @@ async function boot(
 ) {
   const { dir, tokenFile } = makeWorkspace(ws, token);
   const hooks = await pluginModule.server(
-    { directory: dir, worktree: null },
+    { project: { worktree: dir } },
     {
       daemon: {
         url: MEMTIER_URL,

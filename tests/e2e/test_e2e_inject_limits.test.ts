@@ -66,7 +66,7 @@ async function injectTurn(opts: {
     // O token é escopado ao nome EXATO (`alfa`); o boot PINA a identidade via
     // `daemon.workspace` (o derivado carrega o hash do caminho ⇒ 403).
     const hooks = await pluginModule.server(
-      { directory: dir, worktree: null },
+      { project: { worktree: dir } },
       {
         daemon: {
           url: MEMTIER_URL,

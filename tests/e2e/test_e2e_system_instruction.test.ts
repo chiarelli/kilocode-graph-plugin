@@ -26,7 +26,7 @@ const E2E = process.env.E2E === "1";
 async function boot(options: Record<string, unknown>) {
   const dir = mkdtempSync(join(tmpdir(), "graph-e2e-e8s2-"));
   const hooks = await pluginModule.server(
-    { directory: dir, worktree: null },
+    { project: { worktree: dir } },
     {
       daemon: {
         url: "http://127.0.0.1:9",

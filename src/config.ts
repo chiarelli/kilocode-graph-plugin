@@ -13,10 +13,10 @@
  * usa JSON no `.kilo/`); o ARCH §6 é ajustado para refletir isso na E1-S3.
  *
  * **Escopo por workspace.** O arquivo de config do workspace é lido do
- * diretório resolvido do workspace (`ctx.worktree` > `ctx.directory` > cwd), lido
- * no **runtime do Kilo** — NUNCA de `process.cwd()`, que num plugin instalado
- * globalmente aponta para o processo do Kilo, não para o projeto. `loadConfig`
- * recebe esse diretório como segundo argumento.
+ * diretório do PROJETO (`ctx.project.worktree`, via `resolveWorkspaceDir`),
+ * resolvido no **runtime do Kilo** — NUNCA de `process.cwd()`, que num plugin
+ * instalado globalmente aponta para o processo do Kilo, não para o projeto.
+ * `loadConfig` recebe esse diretório como segundo argumento.
  */
 
 import {

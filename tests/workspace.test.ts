@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { resolveWorkspaceDir, workspaceName } from "../src/workspace.ts";
+import { resolveWorkspaceDir, workspaceName, WorkspaceRootError } from "../src/workspace.ts";
 
 const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const HASHED = /^[a-z0-9][a-z0-9_-]*[a-z0-9]-[0-9a-f]{8}$/;
@@ -73,17 +73,60 @@ test("workspace_name_sanitize_collision: saneados ao mesmo nome ⇒ distintos", 
   );
 });
 
-test("workspace_dir_priority: worktree vence directory e cwd", () => {
+test("workspace_dir_from_project_worktree: usa ctx.project.worktree", () => {
   assert.equal(
-    resolveWorkspaceDir({ worktree: "/wt", directory: "/dir" }),
-    "/wt",
+    resolveWorkspaceDir({ project: { worktree: "/proj" } }),
+    "/proj",
   );
 });
 
-test("workspace_dir_fallback_directory: sem worktree usa directory", () => {
-  assert.equal(resolveWorkspaceDir({ directory: "/dir" }), "/dir");
+test("workspace_dir_ignores_session_fields: directory/worktree NÃO são fallback", () => {
+  // Contrato: só o projeto identifica o workspace. Um diretório de sessão
+  // (subpasta/worktree) presente NÃO pode ser usado quando o projeto falta.
+  assert.throws(
+    () => resolveWorkspaceDir({ directory: "/sessao", worktree: "/sessao-wt" }),
+    WorkspaceRootError,
+  );
 });
 
-test("workspace_dir_ignores_root: '/' é descartado, cai no cwd", () => {
-  assert.equal(resolveWorkspaceDir({ worktree: "/", directory: "/" }), process.cwd());
+test("workspace_dir_missing_project: project ausente ⇒ WorkspaceRootError", () => {
+  assert.throws(() => resolveWorkspaceDir({}), WorkspaceRootError);
+  assert.throws(() => resolveWorkspaceDir({ project: null }), WorkspaceRootError);
+  assert.throws(() => resolveWorkspaceDir({ project: {} }), WorkspaceRootError);
+});
+
+test("workspace_dir_invalid_worktree: não-string, vazio, '/' ⇒ WorkspaceRootError", () => {
+  for (const worktree of [null, 42, "", "   ", "/", " / "]) {
+    assert.throws(
+      () => resolveWorkspaceDir({ project: { worktree } as never }),
+      WorkspaceRootError,
+      `worktree=${JSON.stringify(worktree)}`,
+    );
+  }
+});
+
+test("workspace_dir_normalized: caminho é resolvido (sem './' nem '..')", () => {
+  assert.equal(
+    resolveWorkspaceDir({ project: { worktree: "/home/u/proj/./sub/.." } }),
+    "/home/u/proj",
+  );
+});
+
+test("workspace_dir_error_message: explica a ausência de fallback", () => {
+  try {
+    resolveWorkspaceDir({ directory: "/sessao" });
+    assert.fail("deveria lançar");
+  } catch (err) {
+    assert.ok(err instanceof WorkspaceRootError);
+    assert.match(err.message, /ctx\.project\.worktree/);
+    assert.match(err.message, /sem fallback/);
+  }
+});
+
+test("boot_aborts_without_project_worktree: plugin lança e não registra hooks", async () => {
+  const { default: pluginModule } = await import("../src/index.ts");
+  await assert.rejects(
+    () => pluginModule.server({ directory: "/sessao" } as never, {}),
+    WorkspaceRootError,
+  );
 });

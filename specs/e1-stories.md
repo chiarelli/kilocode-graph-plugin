@@ -108,8 +108,17 @@ fixado:
 
 ### 4. `workspace.ts` — dir → nome lógico
 
-Reuso de `resolvePluginWorkspace` (`openviking-memory.js:27`): `ctx.worktree` >
-`ctx.directory` > `process.cwd()`; descarta `"/"`.
+O diretório vem de **`ctx.project.worktree`** — a raiz do PROJETO no runtime do
+Kilo. **Sem fallback**: `ctx.directory`/`ctx.worktree` (diretório da SESSÃO) e
+`process.cwd()` não são lidos. Campo ausente/inválido ⇒ `WorkspaceRootError` e
+o boot do plugin falha (não roda com identidade derivada de estado inválido).
+
+> Revisão: a regra original herdava `resolvePluginWorkspace`
+> (`openviking-memory.js:27`): `ctx.worktree` > `ctx.directory` >
+> `process.cwd()`. Ela derivava a identidade do diretório da sessão, então cada
+> subpasta e cada worktree de sessão criava um workspace memtier novo (nome =
+> `<stem>-<sha1 do caminho>`, e provisionamento com o bearer do gestor). A
+> âncora no projeto elimina a duplicação na origem.
 
 O **nome lógico** do workspace deve casar com o charset da borda
 (`^[a-z0-9][a-z0-9_-]{0,63}$`, sem `--` — `config.py:129`). Decisão:
@@ -200,7 +209,8 @@ health; retry; leitura de `token_file` (na S1 o token pode vir só de env); o
 | `workspace_name_valid` | `/home/u/waweb` | `waweb` (casa o charset da borda) |
 | `workspace_name_sanitized` | `My Project!` | `my-project` |
 | `workspace_name_reserved` | dir que resolve `_iam` | fallback `ws-<hash>` |
-| `workspace_dir_priority` | `ctx.worktree` setado | usa worktree, não directory |
+| `workspace_dir_priority` | `ctx.project.worktree` setado | usa a raiz do projeto; ignora sessão |
+| `workspace_dir_no_fallback` | sem `ctx.project.worktree` | lança `WorkspaceRootError` |
 | `health_ok` | fetch → 200 `{status:"ok"}` | `{ok:true, status:"ok"}` |
 | `health_degraded` | fetch → 503 `{status:"degraded"}` | `{ok:false, status:"degraded"}` |
 | `health_network_error` | fetch lança | `{ok:false, reason:...}`, **não lança** |

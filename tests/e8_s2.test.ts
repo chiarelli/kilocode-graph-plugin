@@ -374,7 +374,7 @@ test("system_hook_registered: plugin(ctx) devolve os DOIS hooks", async () => {
   process.env.KILOCODE_GRAPH_URL = "http://127.0.0.1:9";
   try {
     const hooks = await pluginModule.server(
-      { directory: dir, worktree: null },
+      { project: { worktree: dir } },
       { daemon: { url: "http://127.0.0.1:9", token_file: join(dir, "key.json") } },
     );
     await hooks.dispose?.();
@@ -391,7 +391,7 @@ test("system_plugin_derives_from_config: inject+mcp ligados ⇒ texto no boot", 
   const dir = mkdtempSync(join(tmpdir(), "e8s2-boot-"));
   try {
     const hooks = await pluginModule.server(
-      { directory: dir, worktree: null },
+      { project: { worktree: dir } },
       {
         daemon: {
           url: "http://127.0.0.1:9",

@@ -932,9 +932,9 @@ redescobertas no meio do loop.
      `<workspace>/.kilo/graph-key.json` (`0600`). **A rotação é obrigatória**
      (bearer de claim ⇒ 403 `rotation_required` no plano de dados).
   2. **Escopo por workspace:** `loadConfig(options, dir)` lê o
-     `<dir>/.kilo/graph-plugin.json` do diretório resolvido no runtime
-     (`ctx.worktree` > `ctx.directory` > cwd) — nunca `process.cwd()`; merge
-     **profundo** global↔workspace; `token_file` **confinado** ao workspace; o
+     `<dir>/.kilo/graph-plugin.json` do **projeto** (`ctx.project.worktree`, via
+     `resolveWorkspaceDir`) — nunca `process.cwd()`; merge **profundo**
+     global↔workspace; `token_file` **confinado** ao workspace; o
      `kilo.db` vem da **regra do runtime** (`Path.data` = `XDG_DATA_HOME ??
      ~/.local/share` + `/kilo`, com `KILO_DB`; [ADR-010](docs/adr/010-fonte-do-kilo-db.md)),
      não de env var (removida `KILOCODE_GRAPH_INGEST_DB_PATH`).

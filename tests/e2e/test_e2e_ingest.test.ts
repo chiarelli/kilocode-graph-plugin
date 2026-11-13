@@ -175,7 +175,7 @@ test(
     assert.match(workspaceName(dir), new RegExp(`^${WS}-[0-9a-f]{8}$`));
 
     const hooks = await pluginModule.server(
-      { directory: dir, worktree: null, client: runtimeClient(kiloDir) },
+      { project: { worktree: dir }, client: runtimeClient(kiloDir) },
       {
         daemon: { url: MEMTIER_URL, token_file: tokenFile, program: PROGRAM, workspace: WS, health_timeout_ms: 3000 },
         ingest: { enabled: true, batch_size: BATCH },
@@ -239,7 +239,7 @@ test(
     await createKiloDb(dbPath, sessionId, `ORION_${Date.now().toString(36)}`);
 
     const hooks = await pluginModule.server(
-      { directory: dir, worktree: null, client: runtimeClient(kiloDir) },
+      { project: { worktree: dir }, client: runtimeClient(kiloDir) },
       {
         daemon: { url: MEMTIER_URL, token_file: tokenFile, program: PROGRAM, workspace: WS, health_timeout_ms: 3000 },
         ingest: { enabled: true, batch_size: BATCH },
@@ -309,7 +309,7 @@ test(
     await createKiloDb(dbPath, sessionId, marker, 23, 22);
 
     const hooks = await pluginModule.server(
-      { directory: dir, worktree: null, client: runtimeClient(kiloDir) },
+      { project: { worktree: dir }, client: runtimeClient(kiloDir) },
       {
         daemon: { url: MEMTIER_URL, token_file: tokenFile, program: PROGRAM, workspace: WS, health_timeout_ms: 3000 },
         ingest: { enabled: true, batch_size: 20 },
@@ -391,7 +391,7 @@ test(
     await createKiloDb(dbPath, sessionId, marker);
 
     const hooks = await pluginModule.server(
-      { directory: dir, worktree: null, client: runtimeClient(kiloDir) },
+      { project: { worktree: dir }, client: runtimeClient(kiloDir) },
       {
         daemon: { url: MEMTIER_URL, token_file: tokenFile, program: PROGRAM, workspace: WS, health_timeout_ms: 3000 },
         ingest: { enabled: true, batch_size: BATCH },

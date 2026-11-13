@@ -1,13 +1,24 @@
 /**
  * Resolução de diretório e nome lógico do workspace (E1-S1, decisão 4).
  *
- * Reuso de `resolvePluginWorkspace` do antecessor
- * (`openviking-memory.js:27`): `ctx.worktree` > `ctx.directory` > `process.cwd()`,
- * descartando `"/"`.
+ * A identidade do workspace é a do **PROJETO**, não a do diretório da sessão.
+ * A fonte é `ctx.project.worktree` — a raiz do projeto no runtime do Kilo.
+ *
+ * **Sem fallback.** `ctx.directory`/`ctx.worktree` (diretório da SESSÃO) e
+ * `process.cwd()` não são consultados. Antes desta regra o boot derivava o nome
+ * do diretório da sessão; cada subpasta e cada worktree de sessão virava um
+ * workspace memtier NOVO (nome = `<stem>-<sha1 do caminho>`), e com
+ * `KILOCODE_GRAPH_MANAGER_TOKEN` no ambiente o provisionamento criava o
+ * workspace no plano de controle. A âncora no projeto elimina essa classe de
+ * duplicação na origem.
+ *
+ * Se `ctx.project.worktree` faltar ou for inválido, a resolução **falha**: lança
+ * `WorkspaceRootError`. O boot loga e propaga — o plugin NÃO roda com identidade
+ * derivada de um estado inválido (melhor não funcionar).
  *
  * O **nome lógico** precisa casar o charset da borda
  * (`^[a-z0-9][a-z0-9_-]{0,63}$`, sem `--` — `graphiti-daemon config.py:129`).
- * O mesmo diretório ⇒ o mesmo nome (determinístico).
+ * O mesmo caminho ⇒ o mesmo nome (determinístico).
  */
 
 import { createHash } from "node:crypto";
@@ -25,20 +36,41 @@ const MAX_LEN = 64;
 /** Comprimento do hash curto (`shortHash`) usado como sufixo de desambiguação. */
 const HASH_LEN = 8;
 
-function isUsable(value: string | null | undefined): value is string {
-  return typeof value === "string" && value.trim() !== "" && value !== "/";
+/**
+ * `ctx.project.worktree` ausente ou inutilizável. É erro FATAL de boot: sem a
+ * raiz do projeto não existe identidade de workspace confiável, e derivar de
+ * outro campo é exatamente o defeito que esta regra corrige.
+ */
+export class WorkspaceRootError extends Error {
+  constructor(detail: string) {
+    super(
+      `ctx.project.worktree indisponível (${detail}): sem a raiz do projeto não ` +
+        `há identidade de workspace. O plugin não inicia (sem fallback para ` +
+        `ctx.directory, ctx.worktree ou cwd).`,
+    );
+    this.name = "WorkspaceRootError";
+  }
 }
 
 /**
- * Diretório do workspace do plugin. Prioridade `worktree` > `directory` >
- * `process.cwd()`. Nunca retorna `""` nem `"/"`.
+ * Diretório do workspace do plugin — **sempre** `ctx.project.worktree`.
+ *
+ * @throws {WorkspaceRootError} quando o campo falta, não é string, é vazio ou é
+ *   a raiz do filesystem (`"/"`).
  */
 export function resolveWorkspaceDir(ctx: PluginCtx): string {
-  const worktree = ctx.worktree?.trim();
-  if (isUsable(worktree)) return worktree;
-  const directory = ctx.directory?.trim();
-  if (isUsable(directory)) return directory;
-  return process.cwd();
+  const raw = ctx?.project?.worktree;
+  if (typeof raw !== "string") {
+    throw new WorkspaceRootError(
+      raw === undefined || raw === null
+        ? "campo ausente"
+        : `tipo ${typeof raw} (esperado string)`,
+    );
+  }
+  const trimmed = raw.trim();
+  if (trimmed === "") throw new WorkspaceRootError("campo vazio");
+  if (trimmed === "/") throw new WorkspaceRootError(`valor ${JSON.stringify(raw)}`);
+  return resolve(trimmed);
 }
 
 /**

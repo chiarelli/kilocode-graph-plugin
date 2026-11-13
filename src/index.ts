@@ -44,10 +44,21 @@ import { resolveWorkspaceDir, workspaceName } from "./workspace.ts";
 export { resolveTokenFile } from "./token-file.ts";
 
 const plugin = async (ctx: PluginCtx, options?: PluginOptions) => {
-  // O diretório do workspace vem do runtime do Kilo (`ctx.worktree` >
-  // `ctx.directory` > cwd) ANTES do config: o `.kilo/graph-plugin.json` do
-  // workspace é lido DESSE diretório, nunca de `process.cwd()` (plugin global).
-  const dir = resolveWorkspaceDir(ctx);
+  // Identidade do workspace: `ctx.project.worktree` — a raiz do PROJETO. Sem
+  // fallback (ver `workspace.ts`). Se o runtime não entregar essa âncora, o
+  // boot FALHA: sem raiz de projeto não existe identidade confiável, e derivar
+  // de diretório de sessão já criou um workspace memtier por subpasta/worktree.
+  // Logado e propagado — o plugin não roda com estado inválido.
+  let dir: string;
+  try {
+    dir = resolveWorkspaceDir(ctx);
+  } catch (err) {
+    logFatal("workspace", err);
+    log("boot abortado: plugin desativado (identidade de workspace inválida)");
+    throw err;
+  }
+  // O `.kilo/graph-plugin.json` do PROJETO é lido DESSE diretório, nunca de
+  // `process.cwd()` (plugin global).
   const config = loadConfig(options, dir);
   setDebug(config.debug);
 

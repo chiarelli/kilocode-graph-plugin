@@ -86,7 +86,7 @@ test("e2e provision: manager token ⇒ cria workspace, grava chave, e a chave au
 
     // Boot 1: provisiona.
     const hooks = await pluginModule.server(
-      { directory: dir, worktree: null },
+      { project: { worktree: dir } },
       {
         daemon: {
           url: MEMTIER_URL,
@@ -127,7 +127,7 @@ test("e2e provision: manager token ⇒ cria workspace, grava chave, e a chave au
 
     // Boot 2: a chave existe ⇒ NÃO reprovisiona (não sobrescreve utilizável).
     const hooks2 = await pluginModule.server(
-      { directory: dir, worktree: null },
+      { project: { worktree: dir } },
       {
         daemon: {
           url: MEMTIER_URL,
@@ -161,7 +161,7 @@ test("e2e provision: SEM manager token ⇒ nenhuma chave criada (desligado)", {
   delete process.env.KILOCODE_GRAPH_MANAGER_TOKEN;
   try {
     const hooks = await pluginModule.server(
-      { directory: dir, worktree: null },
+      { project: { worktree: dir } },
       {
         daemon: {
           url: MEMTIER_URL,
