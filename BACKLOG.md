@@ -164,7 +164,7 @@ Convenções válidas para todas as epics:
       nova** (`time_created ASC`, desempate `id`), qualquer que seja o seletor.
       - [x] **E4-S6a** — gramática do `--ingest` no `parseArgs` (consumo até
         `--*`, `recent[~N]`, exclusividade, erros de token)
-      - [ ] **E4-S6b** — resolução/validação em `src/ingest/targets.ts` +
+      - [x] **E4-S6b** — resolução/validação em `src/ingest/targets.ts` +
         `SessionScope.timeCreated` + comparador único; guarda sai do laço
       - [ ] **E4-S6c** — fechamento: docs (`src/cli.ts` header, `README`,
         `src/README`, `ARCHITECTURE` §`ingest/`), typecheck, suite, zero marcadores

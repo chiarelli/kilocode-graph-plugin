@@ -449,6 +449,12 @@ export interface SessionScope {
   sessionDirectory: string;
   /** Diretórios secundários do projeto (`project_directory`, git worktrees). */
   extraDirectories: string[];
+  /**
+   * `session.time_created` (ordenação da seleção de alvos, E4-S6 §11). `0`
+   * quando ausente — a mesma coerção (`coerceEpoch`) da listagem, para que o
+   * caminho de ids e o de `--all`/`recent` ordenem igual.
+   */
+  timeCreated: number;
 }
 
 /**
@@ -465,12 +471,13 @@ export function lookupSessionScope(
     projectWorktree: "",
     sessionDirectory: "",
     extraDirectories: [],
+    timeCreated: 0,
   };
   if (!sessionId) return none;
   try {
     const rows = backend.query(
       "SELECT s.project_id AS project_id, s.directory AS directory, " +
-        "p.worktree AS worktree FROM session s " +
+        "s.time_created AS time_created, p.worktree AS worktree FROM session s " +
         "LEFT JOIN project p ON p.id = s.project_id WHERE s.id = ? LIMIT 1",
       [sessionId],
     );
@@ -500,6 +507,7 @@ export function lookupSessionScope(
       projectWorktree: worktree,
       sessionDirectory: directory,
       extraDirectories: extra,
+      timeCreated: coerceEpoch(row.time_created) ?? 0,
     };
   } catch {
     return none;
@@ -519,7 +527,19 @@ export function sessionBelongsToWorkspace(
   workspaceDir: string,
 ): boolean {
   const scope = lookupSessionScope(backend, sessionId);
-  if (!scope.found) return false;
+  return scope.found && scopeBelongsToWorkspace(scope, workspaceDir);
+}
+
+/**
+ * Decisão de pertencimento **pura** sobre um escopo já lido (E4-S6 §12): pula
+ * candidatos vazios e usa `resolve` + `isPathInside` (mesma regra de antes —
+ * a assinatura pública de `sessionBelongsToWorkspace` não muda). Escopo
+ * `found` sem **nenhuma** âncora não-vazia (caso órfão) ⇒ `false`.
+ */
+export function scopeBelongsToWorkspace(
+  scope: SessionScope,
+  workspaceDir: string,
+): boolean {
   const root = resolve(workspaceDir);
   const candidates = [
     scope.projectWorktree,
@@ -527,7 +547,9 @@ export function sessionBelongsToWorkspace(
     ...scope.extraDirectories,
   ];
   for (const c of candidates) {
-    if (!c) continue;
+    // Âncora vazia OU só de espaço não é âncora (o `kilo.db` grava caminho
+    // absoluto ou `""`; um branco não pode resolver para o cwd).
+    if (!c.trim()) continue;
     if (isPathInside(root, c)) return true;
   }
   return false;
@@ -537,7 +559,9 @@ export function sessionBelongsToWorkspace(
 function isPathInside(parent: string, child: string): boolean {
   const resolved = resolve(child);
   if (resolved === parent) return true;
-  return resolved.startsWith(`${parent}/`);
+  // `parent === "/"` ⇒ o prefixo é `"/"`, não `"//"` (a raiz contém tudo).
+  const prefix = parent.endsWith("/") ? parent : `${parent}/`;
+  return resolved.startsWith(prefix);
 }
 
 /** Entrada da listagem de sessões do workspace (para o CLI `--ingest --all`). */
@@ -546,6 +570,24 @@ export interface WorkspaceSession {
   id: string;
   /** `session.time_created` (ordenação; `0` quando ausente). */
   timeCreated: number;
+}
+
+/**
+ * Comparador **único** de ordenação de sessões (E4-S6 §4): `time_created ASC`,
+ * desempate `id ASC`, e **`0` no empate total** (`time_created` e `id` iguais).
+ * É o único ponto de ordenação — `listWorkspaceSessions` e a resolução de ids
+ * (`targets.ts`) o compartilham, para que nenhum seletor ordene diferente.
+ */
+export function compareSessionsOldestFirst(
+  a: WorkspaceSession,
+  b: WorkspaceSession,
+): number {
+  const diff = a.timeCreated - b.timeCreated;
+  // `NaN`/`Infinity` nunca escapam de `coerceEpoch` (⇒ `0`), mas um chamador
+  // direto não pode produzir um retorno inválido de comparador: cai no `id`.
+  if (Number.isFinite(diff) && diff !== 0) return diff < 0 ? -1 : 1;
+  if (a.id === b.id) return 0;
+  return a.id < b.id ? -1 : 1;
 }
 
 /**
@@ -577,16 +619,27 @@ export function listWorkspaceSessions(
         "AND (d.directory = ? OR d.directory LIKE ? ESCAPE '\\'))",
       [root, likeRoot, root, likeRoot, root, likeRoot],
     );
-    // Projetos com worktree secundária dentro do workspace (uma query só, sem
-    // N+1): a sessão ancora pelo projeto mesmo com `directory` fora.
+    // Worktrees secundárias candidatas por projeto (uma query só, sem N+1): a
+    // sessão ancora pelo projeto mesmo com `directory` fora. O LIKE acima é só
+    // **pré-filtro conservador** (§12) — a decisão final continua sendo o
+    // `isPathInside` em JS, aplicado aqui aos diretórios retornados.
     const inWsProjects = new Set<string>();
     try {
       const dirs = backend.query(
-        "SELECT project_id FROM project_directory WHERE directory = ? OR directory LIKE ? ESCAPE '\\'",
+        "SELECT project_id, directory FROM project_directory " +
+          "WHERE directory = ? OR directory LIKE ? ESCAPE '\\'",
         [root, likeRoot],
       );
       for (const d of dirs) {
-        if (typeof d.project_id === "string" && d.project_id) inWsProjects.add(d.project_id);
+        if (
+          typeof d.project_id === "string" &&
+          d.project_id &&
+          typeof d.directory === "string" &&
+          d.directory &&
+          isPathInside(root, d.directory)
+        ) {
+          inWsProjects.add(d.project_id);
+        }
       }
     } catch {
       // Sem as secundárias a listagem segue com `worktree` + `directory`
@@ -603,13 +656,10 @@ export function listWorkspaceSessions(
         (worktree !== "" && isPathInside(root, worktree)) ||
         (projectId !== "" && inWsProjects.has(projectId));
       if (!belongs) continue;
-      const ts = typeof r.time_created === "number" && Number.isFinite(r.time_created)
-        ? r.time_created
-        : 0;
-      out.push({ id: r.id, timeCreated: ts });
+      out.push({ id: r.id, timeCreated: coerceEpoch(r.time_created) ?? 0 });
     }
     // Mais antiga primeiro (desempate por id — ordem total, determinística).
-    return out.sort((a, b) => a.timeCreated - b.timeCreated || (a.id < b.id ? -1 : 1));
+    return out.sort(compareSessionsOldestFirst);
   } catch {
     return [];
   }
@@ -626,7 +676,7 @@ function escapeLike(s: string): string {
  * (cujo `Number(...)` é `0`, não um epoch real) — sem isso um valor ausente
  * viraria epoch 0 e corromperia `reference_time` e a ordenação do cursor.
  */
-function coerceEpoch(value: unknown): number | null {
+export function coerceEpoch(value: unknown): number | null {
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
   if (typeof value === "string" && value.trim() !== "") {
     const n = Number(value);

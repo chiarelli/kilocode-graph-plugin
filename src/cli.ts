@@ -52,9 +52,7 @@ import {
 import { collectCode, type CollectRuntime } from "./hooks/collect.ts";
 import {
   createBackendProvider,
-  listWorkspaceSessions,
   resolveRuntimeDbPath,
-  sessionBelongsToWorkspace,
   type DbPathSource,
   type SqliteBackend,
 } from "./ingest/db.ts";
@@ -64,7 +62,7 @@ import {
   type IngestRuntime,
 } from "./ingest/routine.ts";
 import { INGEST_STATE_REL_PATH } from "./ingest/state.ts";
-import type { IngestSelection } from "./ingest/targets.ts";
+import { resolveIngestTargets, type IngestSelection } from "./ingest/targets.ts";
 import { createGitPort, type GitPort } from "./index/git.ts";
 import { LOCK_REL_PATH } from "./index/lock.ts";
 import { debug, log, logFatal } from "./logger.ts";
@@ -333,14 +331,19 @@ export async function runCli(args: CliArgs, deps: CliDeps = {}): Promise<number>
 }
 
 /**
- * Ingere sessões do Kilo (dreno completo, como o `session.idle`) a partir dos
- * `session_id`s — ou TODAS as do workspace (`--ingest --all`, da mais antiga
- * para a mais nova). **Confinada ao workspace**: cada sessão só é ingerida
- * quando algum vínculo dela no `kilo.db` está dentro de `dir`; as recusadas
- * (outro workspace/inexistente) são **puladas com log** (não abortam o lote).
- * Exit codes: `0` = concluído (mesmo que todas recusadas/sem pendências),
- * `1` = banco indisponível, `2` = uso inválido (`--all` sem lista — pego no
- * parse — ou nenhuma sessão elegível).
+ * Ingere sessões do Kilo (dreno completo, como o `session.idle`) a partir da
+ * seleção do `--ingest` — lista de ids, `recent[~N]` ou todas as do workspace
+ * (`--all`) — **sempre da mais antiga para a mais nova**.
+ *
+ * **Confinada ao workspace e tudo-ou-nada** (E4-S6 §6): a fase de resolução
+ * (`resolveIngestTargets`) valida TODOS os alvos antes de qualquer efeito;
+ * qualquer id inexistente/de outro workspace ou nenhum alvo ⇒ exit 2 com
+ * **zero** chamadas a `runIngest`, **nenhuma** linha de sucesso/resumo e o
+ * estado `.kilo/graph-ingest.json` intocado. A resolução roda dentro do `try`
+ * para que `provider.close()` sempre execute (§8).
+ *
+ * Exit codes: `0` = concluído, `1` = banco indisponível, `2` = uso inválido
+ * (parse) ou seleção rejeitada pela resolução.
  */
 async function runIngestSessions(
   dir: string,
@@ -353,10 +356,23 @@ async function runIngestSessions(
 ): Promise<number> {
   const { config, client, deps } = opts;
   const dbPath: DbPathSource = deps.dbPath ?? resolveRuntimeDbPath();
-  // Backend injetado (teste) tem precedência; senão abre o `kilo.db` real pela
+  // Backend injetado (teste) tem precedência — e delega `close` ao injetado,
+  // tornando o ciclo de vida observável (§8). Senão abre o `kilo.db` real pela
   // regra do runtime (lazy via provedor — falha de abertura não é cacheada).
-  const provider = deps.ingestBackend
-    ? { get: async () => deps.ingestBackend!, close: () => {} }
+  const injected = deps.ingestBackend;
+  const provider = injected
+    ? {
+        get: async () => injected,
+        // Delega o `close` ao backend injetado (§8) sem deixar um `close` que
+        // lança mascarar o exit code do abort (o provedor real já engole).
+        close: () => {
+          try {
+            injected.close();
+          } catch {
+            // Fechar nunca derruba o CLI.
+          }
+        },
+      }
     : createBackendProvider(dbPath, {
         onError: (err) => logFatal("ingest cli open db", err),
       });
@@ -368,28 +384,24 @@ async function runIngestSessions(
     return 1;
   }
   try {
-    // S6a: consome a seleção no mínimo. `--all` ⇒ todas as do workspace
-    // (ordenadas); `recent[~N]` ⇒ janela das N mais recentes sobre a lista já
-    // ascendente (S6b move isso para `targets.ts`, junto do clamp e do
-    // resumo); ids ⇒ a ordem do argv (S6b passa a ordenar por `time_created`).
-    const workspaceSessions = () => listWorkspaceSessions(backend, dir);
-    const targetIds =
-      ingest.kind === "all"
-        ? workspaceSessions().map((s) => s.id)
-        : ingest.kind === "recent"
-          ? workspaceSessions()
-              .slice(-ingest.count)
-              .map((s) => s.id)
-          : [...new Set(ingest.ids)];
-    if (targetIds.length === 0) {
-      const msg =
-        ingest.kind === "ids"
-          ? "ingest cli: nenhum session_id informado"
-          : `ingest cli: nenhuma sessão do workspace ${dir} para ingerir`;
-      log(msg);
-      reportError(msg);
+    // Fase de resolução (tudo-ou-nada): valida TODOS os alvos antes de agir.
+    // Dentro do `try` para o `finally { provider.close() }` rodar no abort.
+    const resolved = resolveIngestTargets(backend, dir, ingest);
+    if (!resolved.ok) {
+      // §7: um `log` + um `reportError` por erro agregado; nada no stdout,
+      // nenhuma linha de sucesso/resumo.
+      for (const msg of resolved.errors) {
+        log(msg);
+        reportError(msg);
+      }
       return 2;
     }
+    // Clamp de `recent` (§14): aviso no stdout + arquivo, nunca stderr, exit 0.
+    for (const note of resolved.notes) {
+      log(note);
+      reportLine(stripGraphPrefix(note));
+    }
+    const targetIds = resolved.targets.map((s) => s.id);
 
     const runFn = deps.runIngestFn ?? runIngest;
     const rt: IngestRuntime = {
@@ -403,25 +415,14 @@ async function runIngestSessions(
       lock: new Set<string>(),
     };
     let drained = 0;
-    let refused = 0;
     let totalSent = 0;
     let totalRows = 0;
     let lastJob: string | undefined;
     // `drainAll = true`: o resto (< `batch_size`) também sai — igual ao
     // `session.idle`. A rotina nunca lança (falha vira log) e devolve as
-    // passadas (para o resumo no console).
+    // passadas (para o resumo no console). Sem recusa por item: a validação já
+    // foi toda feita acima (`recusadas` não existe mais).
     for (const sessionId of targetIds) {
-      // Guarda de workspace (fail-closed): sessão de OUTRO workspace — ou
-      // inexistente — NUNCA entra no grafo/memória deste. No modo lote a
-      // recusa pula a sessão (não aborta as demais).
-      if (!sessionBelongsToWorkspace(backend, sessionId, dir)) {
-        const msg =
-          `ingest cli: sessão ${sessionId} não pertence ao workspace ${dir}; pulada`;
-        log(msg);
-        reportError(msg);
-        refused += 1;
-        continue;
-      }
       const outcomes: IngestOutcome[] = await runFn(rt, backend, sessionId, true);
       drained += 1;
       totalSent += outcomes.filter((o) => o.sent).length;
@@ -438,8 +439,8 @@ async function runIngestSessions(
       reportLine(stripGraphPrefix(line));
     }
     const summary =
-      `ingest cli: concluído (sessões=${drained} recusadas=${refused} ` +
-      `lotes_enviados=${totalSent} rows=${totalRows}` +
+      `ingest cli: concluído (seleção=${selectionLabel(ingest, targetIds.length)} ` +
+      `sessões=${drained} lotes_enviados=${totalSent} rows=${totalRows}` +
       (lastJob ? ` job_id=${lastJob}` : "") +
       `)`;
     log(summary);
@@ -448,6 +449,20 @@ async function runIngestSessions(
   } finally {
     provider.close();
   }
+}
+
+/**
+ * Rótulo canônico da seleção no resumo (§14): `ids=<n>` | `recent` (para
+ * `count === 1`, qualquer grafia) | `recent~<N>` | `all`. O `n` é a contagem
+ * RESOLVIDA (já dedupeada), para que `seleção=ids=<n>` não contradiga
+ * `sessões=<n>` quando o argv repete um id.
+ */
+function selectionLabel(ingest: IngestSelection, targetCount: number): string {
+  if (ingest.kind === "all") return "all";
+  if (ingest.kind === "recent") {
+    return ingest.count === 1 ? "recent" : `recent~${ingest.count}`;
+  }
+  return `ids=${targetCount}`;
 }
 
 /**

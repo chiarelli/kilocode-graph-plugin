@@ -34,6 +34,7 @@ import {
   lookupSessionScope,
   readBatch,
   resolveRuntimeDbPath,
+  scopeBelongsToWorkspace,
   sessionBelongsToWorkspace,
   type DbRow,
   type IngestMessage,
@@ -1583,6 +1584,70 @@ test("scope_lookup_db_error: banco ilegível ⇒ found=false (nunca lança)", ()
   assert.equal(lookupSessionScope(bad, "ses_a").found, false);
 });
 
+test("scope_lookup_time_created: projeta time_created no escopo", () => {
+  const b = fakeBackend((sql: string): DbRow[] => {
+    if (sql.includes("FROM session")) {
+      return [
+        {
+          project_id: "p1",
+          directory: "/ws",
+          worktree: "/ws",
+          time_created: 7,
+        },
+      ];
+    }
+    return [];
+  });
+  assert.equal(lookupSessionScope(b, "ses_a").timeCreated, 7);
+});
+
+test("scope_lookup_time_missing: sem time_created ⇒ 0", () => {
+  const b = fakeBackend((sql: string): DbRow[] => {
+    if (sql.includes("FROM session")) {
+      return [{ project_id: "p1", directory: "/ws", worktree: "/ws" }];
+    }
+    return [];
+  });
+  assert.equal(lookupSessionScope(b, "ses_a").timeCreated, 0);
+});
+
+test("scope_belongs_pure: decisão de pertencimento sem backend", () => {
+  const base = {
+    found: true,
+    projectWorktree: "/ws",
+    sessionDirectory: "/ws",
+    extraDirectories: [],
+    timeCreated: 0,
+  };
+  assert.equal(scopeBelongsToWorkspace(base, "/ws"), true);
+  assert.equal(
+    scopeBelongsToWorkspace({ ...base, projectWorktree: "/other", sessionDirectory: "/other" }, "/ws"),
+    false,
+  );
+  // Caso órfão: `found` mas nenhuma âncora não-vazia ⇒ false. Nenhum backend
+  // é tocado (a função é pura).
+  assert.equal(
+    scopeBelongsToWorkspace(
+      { ...base, projectWorktree: "", sessionDirectory: "", extraDirectories: [] },
+      "/ws",
+    ),
+    false,
+  );
+});
+
+test("scope_belongs_blank_anchor: âncora só de espaço não conta", () => {
+  // Um branco resolvido contra o cwd não pode virar "pertence" (o `kilo.db`
+  // grava caminho absoluto ou `""`).
+  const scope = {
+    found: true,
+    projectWorktree: "",
+    sessionDirectory: "   ",
+    extraDirectories: [" "],
+    timeCreated: 0,
+  };
+  assert.equal(scopeBelongsToWorkspace(scope, process.cwd()), false);
+});
+
 test("scope_belongs_same: vínculo dentro do workspace ⇒ true", () => {
   const b = scopeBackend({ project_id: "p1", directory: "/ws", worktree: "/ws" });
   assert.equal(sessionBelongsToWorkspace(b, "ses_a", "/ws"), true);
@@ -1663,6 +1728,27 @@ test("list_oldest_first: ordena por time_created ASC (desempate por id)", () => 
   );
 });
 
+test("list_time_created_numeric_string: string numérica ordena como número", () => {
+  // Paridade de coerção (§11): "7" vale 7 no caminho de `--all`/`recent`,
+  // igual ao caminho de ids (`scope_lookup_time_created`).
+  const b = fakeBackend((sql: string): DbRow[] => {
+    if (sql.includes("FROM session")) {
+      return [
+        { id: "ses_str", project_id: "p", directory: "/ws", worktree: "/ws", time_created: "7" },
+        { id: "ses_num", project_id: "p", directory: "/ws", worktree: "/ws", time_created: 3 },
+      ];
+    }
+    return [];
+  });
+  assert.deepEqual(
+    listWorkspaceSessions(b, "/ws").map((s) => [s.id, s.timeCreated]),
+    [
+      ["ses_num", 3],
+      ["ses_str", 7],
+    ],
+  );
+});
+
 test("list_excludes_other_workspace: sessão alheia nunca entra", () => {
   const b = listBackend([
     { id: "ses_own", project_id: "p", directory: "/ws", worktree: "/ws", time_created: 1 },
@@ -1700,6 +1786,30 @@ test("list_includes_nested: subdir do workspace entra", () => {
   assert.deepEqual(
     listWorkspaceSessions(b, "/ws").map((s) => s.id),
     ["ses_sub"],
+  );
+});
+
+test("list_secondary_dir_js_verifies: LIKE é pré-filtro; isPathInside decide", () => {
+  // A query dedicada devolve candidatas "que casam no LIKE"; a decisão final é
+  // em JS. `/ws/../evil` resolve para `/evil` ⇒ fora. `/ws/wt-1` ⇒ dentro.
+  const sessions = [
+    { id: "ses_evil", project_id: "p-evil", directory: "/elsewhere", worktree: "/elsewhere", time_created: 1 },
+    { id: "ses_ok", project_id: "p-ok", directory: "/elsewhere", worktree: "/elsewhere", time_created: 2 },
+  ];
+  const b = fakeBackend((sql: string): DbRow[] => {
+    if (sql.includes("FROM session")) return sessions.map((s) => ({ ...s }));
+    if (sql.includes("FROM project_directory")) {
+      return [
+        { project_id: "p-evil", directory: "/ws/../evil" },
+        { project_id: "p-ok", directory: "/ws/wt-1" },
+      ];
+    }
+    return [];
+  });
+  assert.deepEqual(
+    listWorkspaceSessions(b, "/ws").map((s) => s.id),
+    ["ses_ok"],
+    "só a secundária realmente dentro entra",
   );
 });
 
