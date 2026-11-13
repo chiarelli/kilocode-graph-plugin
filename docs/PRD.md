@@ -93,7 +93,7 @@ O `kilo-openviking-plugin` funciona, mas tem três limitações herdadas do prov
 | FR-201 | Capturar a mensagem do usuário | O conteúdo vem do **`kilo.db`** pelo gatilho `message.updated` (o payload do evento não é fonte — ADR-007) |
 | FR-202 | Enviar para a fila do daemon | `POST /v1/ingest` retorna 202 |
 | FR-203 | **Nunca** bloquear o turno | Latência do hook não cresce com o tamanho do lote |
-| FR-204 | Agrupar por sessão (limiar por lote, sem debounce por tempo) | Envia a cada `batch_size` linhas; o resto é drenado no `session.idle` (ADR-007) |
+| FR-204 | Agrupar por **turno** de conversa (sem limiar por linhas) | Envia quando o turno **fecha** (próximo `user`, teto de 60 mensagens de conteúdo ou 48 KB); `session.idle`/CLI fecham o turno aberto e um flush por idade (30 min) cobre o turno abandonado (E4-S7) |
 | FR-205 | Preservar contexto na compactação | Hook `compacting` sobrevive à summarização |
 
 ### Coleta e sincronização de código (o coletor) — **novo no delta 0.2**

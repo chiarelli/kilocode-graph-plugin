@@ -324,7 +324,7 @@ src/
 │   └── budget.ts         # maxMemories / maxCodeChunks (corte de contagem)
 ├── ingest/               # (E4) — a INGESTÃO (o conteúdo vem do banco)
 │   ├── db.ts             # localiza o kilo.db; lê message+part; cursor (ts,id)
-│   ├── batch.ts          # monta o lote, hash djb2, reference_time, limiar
+│   ├── batch.ts          # corpo com cabeçalho, hash djb2, teto 48 KB/65.536 B
 │   ├── state.ts          # .kilo/graph-ingest.json (sentBatchHashes + cursor)
 │   └── routine.ts        # a rotina única: lê, decide, envia; trava por sessão
 ├── index/                # (E3a) — o COLETOR (chamado pelo CLI)
@@ -445,17 +445,32 @@ Os dois eventos (`message.updated`, `session.idle`) **acordam a MESMA rotina** e
 o evento **nunca** é fonte de conteúdo (ADR-007) — a rotina lê o `kilo.db`. A
 diferença entre os gatilhos é **um parâmetro** (`drainAll`):
 
-| gatilho | `drainAll` | quantos lotes |
-|---|---|---|
-| `message.updated` | `false` | só com o lote cheio (`rows >= batch_size`) |
-| `session.idle` | `true` | **todos + o resto** (até `pendentes == 0`) |
+| gatilho | `drainAll` | `closedByAge` | efeito |
+|---|---|---|---|
+| `message.updated` | `false` | `false` | só turno **fechado** (fronteira/teto); para no aberto |
+| `session.idle` | `true` | `true` | fecha o turno aberto **agora** e drena até esgotar |
+| CLI `--ingest` | `true` | `true` | idem (dreno explícito do operador) |
+| timer de idade | `true` | `true` | só dispara quando `turn_max_age_ms` venceu |
+
+Não há limiar por linhas desde a E4-S7d: a unidade é o **turno** (um `user` com
+conteúdo até o próximo), com teto de **60** mensagens de conteúdo e **48 KB** por
+episódio. `session.idle` e o CLI **afirmam** que o turno acabou; o timer
+**verifica** a idade.
 
 - **Cursor** por identidade `(time_created, id)` — **sem `OFFSET`** (ADR-008): o
   cursor aponta para uma mensagem, não para uma posição; remover linhas antes
   dele não pula nada.
-- **Idempotência no plugin**: `sentBatchHashes` (djb2 sobre `role\0content`),
-  persistido por workspace em `.kilo/graph-ingest.json` com escrita **atômica**.
-  O memtier **não muda**.
+- **Idempotência no plugin**: `sentBatchHashes` (djb2 sobre
+  `session\0firstId\0lastId\0role\0content`), persistido por workspace em
+  `.kilo/graph-ingest.json` com escrita **atômica**. O `sessionId` e os ids
+  entraram na E4-S7b: só `role\0content` colidia entre sessões distintas em 16 de
+  19 grupos medidos, e o modo de falha era perda silenciosa. O memtier **não
+  muda**.
+- **Estado versionado**: `strategy` (`lines20-v1` | `turn-v1`) decide o regime de
+  agrupamento. Um estado legado migra **uma vez**: o cursor recua ao abridor do
+  turno corrente, `sentBatchHashes` é limpo e `sessions`/`sentBatches` ficam.
+- **Cabeçalho de continuação**: uma fatia 2+ leva o texto integral da `user` do
+  turno no topo; sem ele o extrator lê respostas sem o pedido.
 - **`reference_time`** = mensagem mais atual do lote (a fila atrasa; a data do
   envio quebraria a supersessão).
 - **Nunca bloqueia o turno**: o gatilho dispara a rotina em background
@@ -475,9 +490,10 @@ diferença entre os gatilhos é **um parâmetro** (`drainAll`):
       └── injeta 1 part por família (memória antes do código)
 3. LLM responde (pode usar tools MCP — pull)
 4. evento message.updated   → ACORDA a rotina (background; não bloqueia)
-      └── lê o kilo.db pelo cursor; se o lote encheu → POST /v1/ingest (202)
+      └── lê o kilo.db pelo cursor; se o TURNO fechou → POST /v1/ingest (202)
 5. evento session.idle      → ACORDA a MESMA rotina com drainAll
-      └── envia todos os lotes + o RESTO (até pendentes == 0)
+      └── fecha o turno aberto e envia até esgotar
+5b. timer de idade (30 min) → mesmo dreno, quando o turno ficou aberto sem evento
 ```
 
 O evento **não** carrega conteúdo (medido: `parts` ausente / `len=0`); a fonte é
@@ -652,7 +668,8 @@ Nada hardcoded no script (FR-303). **JSON** + env vars, precedência:
 > `INJECT_MAX_CODE_CHUNKS`, `INJECT_CODE_LABELS`, `INJECT_CODE_MIN_SCORE`,
 > `INJECT_INSTRUCTION_ENABLED`, `INDEX_ENABLED`, `INDEXER_BIN`,
 > `INDEX_SYNC_TIMEOUT_MS`, `INDEX_LOAD_IGNORES`, `MCP_ENABLED`, `MCP_NAME`, `DEBUG`,
-> `INGEST_ENABLED`, `INGEST_BATCH_SIZE`, `INGEST_MAX_HASHES`, `INGEST_TIMEOUT_MS`,
+> `INGEST_ENABLED`, `INGEST_BATCH_SIZE`, `INGEST_TURN_MAX_AGE_MS`,
+> `INGEST_MAX_HASHES`, `INGEST_TIMEOUT_MS`,
 > `MANAGER_TOKEN`, `WORKSPACE`. O prefixo da env de config é `KILOCODE_GRAPH_` (o
 > `openviking` do antecessor mudou).
 >
@@ -715,8 +732,9 @@ Nada hardcoded no script (FR-303). **JSON** + env vars, precedência:
 > **exceção consciente**: o E3c não estava specado quando o E1 fechou (a segunda
 > onda era "spec sob demanda"), então a epic dona as declara e a exceção é
 > registrada no histórico do BACKLOG. As chaves de `ingest.*` foram declaradas
-> pela própria **E4** (`ingest.enabled`/`batch_size`/`max_hashes`/`timeout_ms`;
-> default `enabled=false`). O caminho do `kilo.db` **não** é config: vem da
+> pela própria **E4** (`ingest.enabled`/`batch_size`/`turn_max_age_ms`/
+> `max_hashes`/`timeout_ms`; default `enabled=false`, `batch_size=60` — teto de
+> mensagens **com conteúdo** por episódio —, `turn_max_age_ms=1800000`). O caminho do `kilo.db` **não** é config: vem da
 > **regra do runtime do Kilo** (`Path.data` = `XDG_DATA_HOME ?? ~/.local/share`
 > + `/kilo`, com `KILO_DB`; ver [ADR-010](adr/010-fonte-do-kilo-db.md)) — a env
 > `INGEST_DB_PATH` foi removida. `/path` expõe `state`/`config`/`worktree`/

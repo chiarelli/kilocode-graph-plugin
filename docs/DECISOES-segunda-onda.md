@@ -90,6 +90,15 @@ Não é correção — é **custo**. Mesmo corpus, mesmo resultado de qualidade:
 | 20 | 10 s | 15/16 | **1×** |
 | 1 | 1.405 s | 16/16 | **~140×** |
 
+> **Emenda (E4-S7, 2026-11-13).** A conclusão de custo continua válida — batch
+> grande é ~140× mais barato que batch=1 —, mas o **agrupamento** mudou. A unidade
+> passou a ser o **turno de conversa**, não 20 linhas: 91,0% dos turnos têm menos
+> de 20 mensagens de conteúdo e ficariam presos para sempre no regime por linhas
+> (`batch=20` cego à fronteira). O teto de 60 mensagens por episódio foi medido
+> na RFC-005 §10.3 e 97,2% dos turnos nunca fatiam. O ótimo de custo medido aqui
+> continua sendo o argumento para não enviar 1 mensagem por job — não para fatiar
+> por linha.
+
 ### 2.3 Ressalvas honestas (não afirmar além do medido)
 
 - **n=1 corpus.** A dispersão do LLM é real: `duration_s` por episódio variou de

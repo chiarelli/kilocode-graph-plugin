@@ -330,9 +330,9 @@ async function runIngestSessions(
     let totalSent = 0;
     let totalRows = 0;
     let lastJob: string | undefined;
-    // `drainAll = true`: o resto (< `batch_size`) também sai — igual ao
-    // `session.idle`. A rotina nunca lança (falha vira log) e devolve as
-    // passadas (para o resumo no console).
+    // `drainAll = true`: o turno ABERTO também sai — igual ao `session.idle`.
+    // A rotina nunca lança (falha vira log) e devolve as passadas (para o
+    // resumo no console).
     for (const sessionId of targetIds) {
       // Guarda de workspace (fail-closed): sessão de OUTRO workspace — ou
       // inexistente — NUNCA entra no grafo/memória deste. No modo lote a

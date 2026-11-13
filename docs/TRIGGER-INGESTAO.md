@@ -194,10 +194,15 @@ no servidor. A ausência do campo no `IngestBody` deixa de ser um gap a corrigir
 passa a ser o **contrato aceito**: o plugin é o dono da idempotência.
 
 ```js
-batchHash(payload) { /* djb2 sobre role\0content */ }
+batchHash(payload) { /* djb2 sobre role\0content — DESENHO DO ANTECESSOR */ }
 ...
 if (!this.state.sentBatchHashes[hash]) { ...enviar...; this.state.sentBatchHashes[hash] = true; }
 ```
+
+> **Atual (E4-S7b):** o hash passou a ser
+> `session\0firstId\0lastId\0role\0content`. Só `role\0content` colidia entre
+> sessões distintas (16 de 19 grupos medidos), e a falha era silenciosa — o lote
+> era pulado por `hasSentBatch`.
 
 O guard vive no **estado do plugin** (`sentBatchHashes`), não no memtier.
 
@@ -237,8 +242,11 @@ Vantagens do offset sobre buffer de eventos:
 | **restart sobrevive** | reinício do plugin não perde o que já foi processado |
 | **sem parcial** | ao ler o DB, a mensagem já está persistida e completa (§2.2-bis) |
 
-E quem decide enviar continua sendo o **limiar de valor** (decisão do E4) — os
-eventos não competem com isso.
+E quem decide enviar é o **fecho do turno** (E4-S7): fronteira de `user`, teto de
+60 mensagens de conteúdo, teto de 48 KB, ou `session.idle`/CLI/timer de idade. A
+versão original deste documento falava em "limiar de valor" (20 linhas); a
+medição da RFC-005 §6.1 mostrou que 91,0% dos turnos têm menos de 20 mensagens de
+conteúdo e ficariam presos nesse limiar. Os eventos não competem com isso.
 
 ⚠️ **Ponto a resolver no E4:** qual coluna/ordenação define "as próximas N". O
 antecessor usa `ORDER BY time_created ASC, id ASC` com `OFFSET` — que **não** é o
@@ -254,7 +262,7 @@ Concorda com a medição (§3): sem o guard, o fallback **duplica fatos**
 (`relações 9 → 11`, fato do Bruno `[2x]`). O mecanismo:
 
 ```
-hash = batchHash(lote lido do DB)        // djb2 sobre `role\0content` (padrão do antecessor)
+hash = batchHash(lote lido do DB)        // djb2 `session\0ids\0role\0content` (E4-S7b)
 if (sentBatchHashes[hash]) → NÃO envia   // prova de que ESTE lote já foi
 else                       → envia e grava o hash
 ```
@@ -416,7 +424,7 @@ encoberto — e ele já produziu perda real.**
 | fonte | lê do banco (`messagesFromDb`, `:1159`) — **não** dos eventos ✔ |
 | progresso | `processedMessages` (offset) + `sentBatchHashes` (prova), persistidos em `.kilo/openviking-ingest.json` ✔ |
 | escrita atômica | `writeFileSync(tmp)` + `renameSync` ✔ |
-| dedup | `batchHash` (djb2 `role\0content`) barra reenvio ✔ |
+| dedup | `batchHash` (djb2 `session\0ids\0role\0content`) barra reenvio ✔ |
 
 #### O bug: `caughtUp=true` com resto na fila (a sessão **fica presa**)
 
@@ -472,6 +480,8 @@ nunca é processada. Confirmado no estado real, não em teoria.
   num job menor, sem esperar limiar.
 - **`caughtUp` não deve ser setado com pendência** — ou o flag é "nada pendente"
   (não "sem lote cheio"), ou o rearme não pode exigir `delta >= batchSize`.
+  **Implementado (E4-S7d):** o limiar por linhas deixou de existir; a terminação
+  do dreno é `isExhausted` (nenhuma linha após o cursor), não "lote cheio".
 - O `sentBatchHashes` do antecessor (181 + 109 hashes, **sem TTL**) confirma a
   dívida L-2.
 

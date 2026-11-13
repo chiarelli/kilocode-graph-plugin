@@ -29,8 +29,8 @@ src/
 │   └── uuid.ts           # ⬅ NOVO (E8-S1) — `isValidUuid` (8-4-4-4-12), regra única dos dois blocos
 ├── ingest/               # (E4) — a INGESTÃO (conteúdo vem do kilo.db)
 │   ├── db.ts             # localiza o kilo.db; lê message+part; cursor (ts,id)
-│   ├── batch.ts          # lote, hash djb2, reference_time, limiar
-│   ├── state.ts          # .kilo/graph-ingest.json (hashes + cursor; atômico)
+│   ├── batch.ts          # corpo+cabeçalho, hash djb2, teto 48 KB / 65.536 B
+│   ├── state.ts          # .kilo/graph-ingest.json (strategy+hashes+cursor; atômico)
 │   └── routine.ts        # a rotina única: lê, decide, envia; trava por sessão
 ├── index/                # (E3a) — o COLETOR (chamado pelo CLI)
 │   ├── runner.ts         # spawn do rust_indexer; JSONL; pause/resume
@@ -218,7 +218,6 @@ readTurn(backend, sessionId, cursor, limits, onPoison?): TurnRead
 isExhausted(backend, sessionId, cursor): boolean   // fim da sessão (query vazia)
 findTurnOpener(backend, sessionId, cursor): IngestMessage | null
 cursorBefore(backend, sessionId, message): SessionCursor
-readBatch(...)  // @deprecated: janela de linhas; removida na E4-S7e
 
 // batch.ts — puro.
 buildBatch(messages, sessionId, opener?, isContinuation?): Batch // reference_time = msg + atual
@@ -234,15 +233,17 @@ markBatchSent(state, hash, maxHashes?)                // L-2: teto FIFO
 markBatchAccepted(state, audit, maxHashes?)           // L-1: aceite ≠ confirmação
 
 // routine.ts — a rotina única.
-ingestOnce(rt, backend, sessionId, drainAll?): IngestOutcome
+ingestOnce(rt, backend, sessionId, drainAll?, closedByAge?): IngestOutcome
 runIngest(rt, backend, sessionId, drainAll?)          // trava por sessão; nunca lança
-//   `drainAll=false` (message.updated): respeita o limiar.
-//   `drainAll=true`  (session.idle):    drena tudo + o resto (pendentes==0).
+//   `drainAll=false` (message.updated): só turno FECHADO; para no aberto.
+//   `drainAll=true`  (session.idle/CLI):  fecha o turno aberto e drena até esgotar.
+//   Sem limiar por linhas desde a E4-S7d: a unidade de envio é o turno.
 
 // hooks/ingest.ts
 function ingestHook(rt): { event, dispose }
-//   os dois eventos acordam a MESMA rotina (o hook resolve `drainAll`) em
-//   background; `dispose` fecha o handle do SQLite. Nunca bloqueia o turno.
+//   os eventos acordam a MESMA rotina em background; `dispose` fecha o handle do
+//   SQLite e limpa os timers. Nunca bloqueia o turno. Um turno que fica ABERTO
+//   ganha um timer de idade (`turn_max_age_ms`, default 30 min) que o drena.
 ```
 
 ### `provision.ts` (provisionamento do workspace 1:1 — implementado)
@@ -355,7 +356,8 @@ default. Em `options`, o placeholder `{env:VAR}` resolve a env var citada
 | `code_index.sync_timeout_ms` | `KILOCODE_GRAPH_INDEX_SYNC_TIMEOUT_MS` | `120000` |
 | `code_index.load_ignores` | `KILOCODE_GRAPH_INDEX_LOAD_IGNORES` | `false` |
 | `ingest.enabled` | `KILOCODE_GRAPH_INGEST_ENABLED` | `false` |
-| `ingest.batch_size` | `KILOCODE_GRAPH_INGEST_BATCH_SIZE` | `20` |
+| `ingest.batch_size` | `KILOCODE_GRAPH_INGEST_BATCH_SIZE` | `60` (teto de mensagens **com conteúdo** por episódio) |
+| `ingest.turn_max_age_ms` | `KILOCODE_GRAPH_INGEST_TURN_MAX_AGE_MS` | `1800000` (30 min; `0`/inválido ⇒ default; > 7 dias ⇒ clamp) |
 | `ingest.max_hashes` | `KILOCODE_GRAPH_INGEST_MAX_HASHES` | `5000` |
 | `ingest.timeout_ms` | `KILOCODE_GRAPH_INGEST_TIMEOUT_MS` | `15000` |
 | `mcp.enabled` | `KILOCODE_GRAPH_MCP_ENABLED` | `true` |

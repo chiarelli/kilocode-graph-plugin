@@ -37,7 +37,6 @@ import {
   IngestReadError,
   listWorkspaceSessions,
   lookupSessionScope,
-  readBatch,
   readTurn,
   resolveRuntimeDbPath,
   sessionBelongsToWorkspace,
@@ -75,7 +74,7 @@ interface FakeMsg {
 /**
  * Backend fake realista: honra o cursor `(time_created, id)` na query de
  * `message` e devolve os `part` por `message_id`. Assim o teste exercita o
- * caminho real de `readBatch`, não um stub ingênuo.
+ * caminho real de `readTurn`, não um stub ingênuo.
  */
 function makeBackend(msgs: FakeMsg[]): SqliteBackend {
   return fakeBackend((sql: string, params: unknown[]): DbRow[] => {
@@ -126,23 +125,8 @@ function makeBackend(msgs: FakeMsg[]): SqliteBackend {
   });
 }
 
-/** Gera `n` mensagens user/assistant alternadas com texto. */
-function genMsgs(n: number, startTs = 1000): FakeMsg[] {
-  const out: FakeMsg[] = [];
-  for (let i = 0; i < n; i++) {
-    out.push({
-      id: `msg_${String(i).padStart(3, "0")}`,
-      session_id: "ses_a",
-      time_created: startTs + i,
-      role: i % 2 === 0 ? "user" : "assistant",
-      texts: [`texto ${i}`],
-    });
-  }
-  return out;
-}
-
 /**
- * Descritor de turno (E4-S7e). A fixture 1:1 `genMsgs` cria um mundo que não
+ * Descritor de turno (E4-S7e). A fixture 1:1 antiga criava um mundo que não
  * existe (o corpus real é ~8,6:1 e o turno p50 tem 4 mensagens de conteúdo);
  * `genTurns` descreve turnos reais: abridor, réplicas de assistant, linhas sem
  * conteúdo e `user` silencioso.
@@ -167,6 +151,11 @@ function textOfBytes(bytes: number, seed = 0): string {
   const prefix = `#${seed} `;
   const pad = Math.max(0, bytes - prefix.length);
   return `${prefix}${"x".repeat(pad)}`.slice(0, Math.max(bytes, prefix.length));
+}
+
+/** Uma linha de turno realista: `opener` `user` + N-1 assistants de conteúdo. */
+function singleTurn(count: number, startTs = 1000): FakeMsg[] {
+  return genTurns([{ opener: { text: "pedido" }, assistants: [{ count: count - 1 }] }], startTs).rows;
 }
 
 /**
@@ -408,48 +397,66 @@ test("db_runtime_path_xdg_whitespace: XDG_DATA_HOME com espaços é trimado", ()
   );
 });
 
-test("db_read_batch: remonta texto (user+assistant), cursor por tupla e sem OFFSET", () => {
-  const msgs = genMsgs(3, 100);
-  const backend = makeBackend(msgs);
-  const read = readBatch(backend, "ses_a", { last_ts: 0, last_id: "" }, 10);
+/*
+ * Migração dos testes que chamavam `readBatch` direto (E4-S7e). A tabela da
+ * spec aponta destino `s7a_turn_read_single`/`s7a_frontier_user_not_consumed`/
+ * `s7a_tail_noncontent_consumed` para estes casos, mas esses nomes JÁ existem
+ * (são os testes de contrato do `readTurn` da S7a, com fixture própria). Dar o
+ * mesmo nome a dois testes seria uma colisão; estes pinam o mesmo comportamento
+ * por outro ângulo (leitura completa, avanço de cursor, linha sem texto, outra
+ * sessão) e mantêm a cobertura que os antigos `db_read_batch*` tinham.
+ */
+test("turn_read_one_turn: remonta texto (user+assistant), cursor por tupla e sem OFFSET", () => {
+  const { rows } = genTurns([{ opener: { text: "p" }, assistants: [{ count: 2 }] }]);
+  const backend = makeBackend(rows);
+  const read = readTurn(backend, "ses_a", { last_ts: 0, last_id: "" }, turnLimits({
+    closedByAge: true,
+  }));
   assert.equal(read.rows, 3);
   assert.equal(read.messages.length, 3);
   assert.deepEqual(
-    read.messages.map((m) => m.content),
-    ["texto 0", "texto 1", "texto 2"],
+    read.messages.map((m) => m.role),
+    ["user", "assistant", "assistant"],
   );
-  assert.deepEqual(read.last, { last_ts: 102, last_id: "msg_002" });
+  assert.deepEqual(read.last, { last_ts: 1002, last_id: "msg_002" });
 });
 
-test("db_read_batch_cursor_advances: cursor avança e não relê o já lido", () => {
-  const backend = makeBackend(genMsgs(5, 100));
-  const first = readBatch(backend, "ses_a", { last_ts: 0, last_id: "" }, 2);
-  assert.equal(first.rows, 2);
-  const second = readBatch(backend, "ses_a", first.last!, 2);
+test("turn_read_cursor_advances: cursor avança e não relê o já lido", () => {
+  const { rows } = genTurns([
+    { opener: { text: "p1" }, assistants: [{ count: 1 }] },
+    { opener: { text: "p2" }, assistants: [{ count: 1 }] },
+  ]);
+  const backend = makeBackend(rows);
+  const first = readTurn(backend, "ses_a", { last_ts: 0, last_id: "" }, turnLimits());
+  const second = readTurn(backend, "ses_a", first.last!, turnLimits());
   assert.deepEqual(
     second.messages.map((m) => m.id),
     ["msg_002", "msg_003"],
   );
 });
 
-test("db_read_batch_skips_nontext: linha sem texto não vira mensagem, mas avança o cursor", () => {
+test("turn_read_skips_nontext: linha sem texto não vira mensagem, mas avança o cursor", () => {
   const backend = makeBackend([
     { id: "msg_000", session_id: "ses_a", time_created: 1, role: "user", texts: [] },
     { id: "msg_001", session_id: "ses_a", time_created: 2, role: "assistant", texts: ["ok"] },
   ]);
-  const read = readBatch(backend, "ses_a", { last_ts: 0, last_id: "" }, 10);
+  const read = readTurn(backend, "ses_a", { last_ts: 0, last_id: "" }, turnLimits({
+    closedByAge: true,
+  }));
   assert.equal(read.rows, 2);
   assert.equal(read.messages.length, 1);
   assert.equal(read.messages[0]!.id, "msg_001");
   assert.deepEqual(read.last, { last_ts: 2, last_id: "msg_001" });
 });
 
-test("db_read_batch_other_session: só a sessão pedida é lida", () => {
+test("turn_read_other_session: só a sessão pedida é lida", () => {
   const backend = makeBackend([
     { id: "m1", session_id: "ses_a", time_created: 1, role: "user", texts: ["a"] },
     { id: "m2", session_id: "ses_b", time_created: 2, role: "user", texts: ["b"] },
   ]);
-  const read = readBatch(backend, "ses_b", { last_ts: 0, last_id: "" }, 10);
+  const read = readTurn(backend, "ses_b", { last_ts: 0, last_id: "" }, turnLimits({
+    closedByAge: true,
+  }));
   assert.deepEqual(read.messages.map((m) => m.content), ["b"]);
 });
 
@@ -925,7 +932,10 @@ test("ingest_once_client_error: erro do client propaga; cursor NÃO avança", as
 test("ingest_once_empty_text: turno sem conteúdo ⇒ não envia, avança o cursor", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    const backend = makeBackend(genMsgs(20, 1000).map((m) => ({ ...m, texts: [] })));
+    // 20 linhas sem conteúdo nenhum (nem abridor): a janela é só cauda.
+    const backend = makeBackend(
+      singleTurn(20).map((m) => ({ ...m, texts: [] })),
+    );
     const { client, calls } = stubClient(async () => ({ job_id: "j" }));
     const outcome = await ingestOnce(rt(statePath, client), backend, "ses_a", true);
     assert.equal(outcome.sent, false);
@@ -943,7 +953,7 @@ test("ingest_once_empty_text: turno sem conteúdo ⇒ não envia, avança o curs
 test("ingest_once_disabled: desligado ⇒ no-op", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    const backend = makeBackend(genMsgs(20, 1000));
+    const backend = makeBackend(singleTurn(20));
     const { client, calls } = stubClient(async () => ({ job_id: "j" }));
     const outcome = await ingestOnce(
       rt(statePath, client, { enabled: false }),
@@ -960,7 +970,7 @@ test("ingest_once_disabled: desligado ⇒ no-op", async () => {
 test("run_ingest_never_throws: falha do client vira log, sem exceção", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    const backend = makeBackend(genMsgs(20, 1000));
+    const backend = makeBackend(singleTurn(20));
     const { client } = stubClient(async () => {
       throw new AuthError(401, "sem token");
     });
@@ -1376,11 +1386,11 @@ test("hook_disabled: desligado ⇒ nenhum evento dispara a rotina", async () => 
   try {
     const { client, calls } = stubClient(async () => ({ job_id: "j" }));
     const hooks = ingestHook({
-      cfg: { enabled: false, batch_size: 20, max_hashes: 5000 },
+      cfg: { enabled: false, batch_size: 60, turn_max_age_ms: 1_800_000, max_hashes: 5000 },
       dbPath: "ignored",
       statePath,
       client,
-      backend: makeBackend(genMsgs(20, 1000)),
+      backend: makeBackend(singleTurn(20)),
     });
     await hooks.event({
       event: { type: "message.updated", properties: { info: { sessionID: "ses_a" } } },
@@ -1430,11 +1440,11 @@ test("hook_ignores_unknown_events: eventos que não são os dois gatilhos são i
   try {
     const { client, calls } = stubClient(async () => ({ job_id: "j" }));
     const hooks = ingestHook({
-      cfg: { enabled: true, batch_size: 20, max_hashes: 5000 },
+      cfg: { enabled: true, batch_size: 60, turn_max_age_ms: 1_800_000, max_hashes: 5000 },
       dbPath: "ignored",
       statePath,
       client,
-      backend: makeBackend(genMsgs(20, 1000)),
+      backend: makeBackend(singleTurn(20)),
     });
     await hooks.event({
       event: { type: "message.part.updated", properties: { sessionID: "ses_a" } },
@@ -1509,21 +1519,22 @@ test("client_ingest_infra: 503 ⇒ InfraError", async () => {
 
 /**
  * Demonstração aritmética do defeito do `OFFSET` (padrão E3a/E3b), com o cursor
- * real (`readBatch`) do lado correto.
+ * real (`readTurn`) do lado correto.
  *
  * A parte (a) mostra o **modelo** posicional: uma remoção antes do cursor desloca
- * a posição numérica e pula mensagens. A parte (b) prova que o `readBatch` (por
+ * a posição numérica e pula mensagens. A parte (b) prova que o `readTurn` (por
  * tupla) NÃO pula. Nota honesta: a parte (a) é aritmética sobre um array, não
- * exercita o `readBatch` — a garantia de que o SQL real **não contém `OFFSET`** é
+ * exercita o `readTurn` — a garantia de que o SQL real **não contém `OFFSET`** é
  * provada por `s2_offset_regression_realsqlite` (guarda de shape sobre o SQL
- * emitido) + a comparação contra SQLite real. Juntos, reintroduzir `OFFSET` no
- * `readBatch` reprova (o guard de shape falha).
+ * emitido) + a comparação contra SQLite real.
  *
  * Dataset: 100 mensagens `(ts, id)`; o cursor já leu até a posição 50; então 20
  * linhas ANTES do cursor são removidas (compactação); quem lê a seguir?
  */
 test("s2_offset_regression: cursor posicional PULA após remoção; tupla NÃO (discriminação)", () => {
-  const all = genMsgs(100, 1000);
+  // Fixture REALISTA: um turno longo (o cursor por tupla não pode parar na
+  // fronteira por acidente). 100 linhas, todas do mesmo turno.
+  const all = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 99 }] }]).rows;
   const readCursor = { last_ts: all[49]!.time_created, last_id: all[49]!.id };
 
   // Cenário: 20 linhas antes do cursor foram removidas (compactação).
@@ -1545,7 +1556,10 @@ test("s2_offset_regression: cursor posicional PULA após remoção; tupla NÃO (
 
   // (b) Abordagem CORRETA: tupla `(time_created, id)`. Nada é pulado.
   const backend = makeBackend(remaining);
-  const read = readBatch(backend, "ses_a", readCursor, 5);
+  const read = readTurn(backend, "ses_a", readCursor, turnLimits({
+    maxMessages: 5,
+    closedByAge: true,
+  }));
   assert.deepEqual(
     read.messages.map((m) => m.time_created),
     [1050, 1051, 1052, 1053, 1054],
@@ -1554,7 +1568,8 @@ test("s2_offset_regression: cursor posicional PULA após remoção; tupla NÃO (
 });
 
 test("s2_read_error_does_not_advance: falha ao ler os `part` NÃO avança o cursor", () => {
-  const base = makeBackend(genMsgs(20, 1000));
+  const { rows } = genTurns([{ opener: { text: "pedido" }, assistants: [{ count: 19 }] }]);
+  const base = makeBackend(rows);
   let partCalls = 0;
   // Primeira leitura dos `part` falha (SQLITE_BUSY/WAL); as seguintes funcionam.
   const flaky: SqliteBackend = {
@@ -1569,22 +1584,25 @@ test("s2_read_error_does_not_advance: falha ao ler os `part` NÃO avança o curs
   };
 
   assert.throws(
-    () => readBatch(flaky, "ses_a", { last_ts: 0, last_id: "" }, 20),
+    () => readTurn(flaky, "ses_a", { last_ts: 0, last_id: "" }, turnLimits({ maxMessages: 20 })),
     (e: unknown) => e instanceof IngestReadError,
     "leitura de `part` indisponível deve lançar IngestReadError (transitório)",
   );
 
   // A retentativa (agora o banco respondeu) recupera as MESMAS mensagens —
   // prova de que o cursor não avançou sobre o lote que falhou.
-  const read = readBatch(flaky, "ses_a", { last_ts: 0, last_id: "" }, 20);
+  const read = readTurn(flaky, "ses_a", { last_ts: 0, last_id: "" }, turnLimits({
+    maxMessages: 20,
+    closedByAge: true,
+  }));
   assert.equal(read.messages.length, 20);
-  assert.equal(read.messages[0]!.content, "texto 0");
+  assert.equal(read.messages[0]!.content, "pedido");
 });
 
 test("s2_ingest_read_error_degrades_without_sending: rotina loga e não envia", async () => {
   const { statePath, cleanup } = tmpState();
   try {
-    const base = makeBackend(genMsgs(20, 1000));
+    const base = makeBackend(singleTurn(20));
     const flaky: SqliteBackend = {
       query: (sql, params) => {
         if (sql.includes("FROM part")) throw new Error("disk I/O error");
@@ -1602,7 +1620,7 @@ test("s2_ingest_read_error_degrades_without_sending: rotina loga e não envia", 
 });
 
 test("s2_poison_row_logged: linha com `data` não-JSON avança mas deixa rastro", () => {
-  const msgs = genMsgs(3, 1000);
+  const msgs = singleTurn(3);
   const backend = fakeBackend((sql: string, params: unknown[]): DbRow[] => {
     if (sql.includes("FROM message")) {
       const [sid, ts, ts2, id, limit] = params as [string, number, number, string, number];
@@ -1626,15 +1644,25 @@ test("s2_poison_row_logged: linha com `data` não-JSON avança mas deixa rastro"
     return [];
   });
   const poisoned: string[] = [];
-  const read = readBatch(backend, "ses_a", { last_ts: 0, last_id: "" }, 10, (id) =>
-    poisoned.push(id),
+  const read = readTurn(
+    backend,
+    "ses_a",
+    { last_ts: 0, last_id: "" },
+    turnLimits({ maxMessages: 10, closedByAge: true }),
+    (id) => poisoned.push(id),
   );
   assert.deepEqual(poisoned, ["msg_poison"], "a linha veneno deve ser reportada");
   // Avança o cursor (irrecuperável) e não vira mensagem.
   assert.deepEqual(read.last, { last_ts: 1002, last_id: msgs[2]!.id });
   assert.equal(read.messages.some((m) => m.id === "msg_poison"), false);
   // Segundo run não relê a veneno (cursor já passou) — não é retrabalho eterno.
-  const again = readBatch(backend, "ses_a", read.last!, 10, (id) => poisoned.push(id));
+  const again = readTurn(
+    backend,
+    "ses_a",
+    read.last!,
+    turnLimits({ maxMessages: 10 }),
+    (id) => poisoned.push(id),
+  );
   assert.deepEqual(poisoned, ["msg_poison"]);
   assert.equal(again.rows, 0);
 });
@@ -1727,7 +1755,14 @@ test("s2_offset_regression_realsqlite: remoção antes do cursor ⇒ PULADAS=0 (
     );
     const insP = db.prepare("INSERT INTO part (id, message_id, data) VALUES (?,?,?)");
     for (let i = 0; i < 100; i++) {
-      insM.run(`msg_${String(i).padStart(3, "0")}`, "ses_a", 1000 + i, JSON.stringify({ role: "user" }));
+      // Fixture realista: UM turno (o 1º `user` abre; o resto é assistant).
+      // Alternar 1:1 criaria 100 turnos e a leitura pararia na 1ª fronteira.
+      insM.run(
+        `msg_${String(i).padStart(3, "0")}`,
+        "ses_a",
+        1000 + i,
+        JSON.stringify({ role: i === 0 ? "user" : "assistant" }),
+      );
       insP.run(`p_${i}`, `msg_${String(i).padStart(3, "0")}`, JSON.stringify({ type: "text", text: `t${i}` }));
     }
     // Cursor já leu até a posição 60 (ts=1059, msg_059): o que veio ANTES dele
@@ -1743,7 +1778,7 @@ test("s2_offset_regression_realsqlite: remoção antes do cursor ⇒ PULADAS=0 (
       .all()[0]!.c as number;
     assert.equal(remainingAfterCursor, 40, "as 40 mensagens pós-cursor devem sobreviver");
 
-    // Guarda de SHAPE do SQL (discriminação direta): o `readBatch` não pode
+    // Guarda de SHAPE do SQL (discriminação direta): o `readTurn` não pode
     // emitir `OFFSET` — reintroduzir posição numérica tem de **reprovar** aqui.
     let capturedSql = "";
     const backend: SqliteBackend = {
@@ -1753,10 +1788,13 @@ test("s2_offset_regression_realsqlite: remoção antes do cursor ⇒ PULADAS=0 (
       },
       close: () => db.close(),
     };
-    const first = readBatch(backend, "ses_a", cursor, 1000);
+    const first = readTurn(backend, "ses_a", cursor, turnLimits({
+      maxMessages: 1000,
+      closedByAge: true,
+    }));
     assert.ok(
       !/offset/i.test(capturedSql),
-      `readBatch não pode usar OFFSET (cursor por identidade, ADR-008); SQL=${capturedSql}`,
+      `readTurn não pode usar OFFSET (cursor por identidade, ADR-008); SQL=${capturedSql}`,
     );
     // PULADAS = 0: a primeira lida é a imediatamente após o cursor (ts=1060).
     assert.equal(first.messages[0]!.time_created, 1060, "deve retomar em ts=1060 (PULADAS=0)");
@@ -1779,9 +1817,9 @@ test("adv_l1_log_emitted: o log do envio registra aceite NÃO confirmado", async
   const lines: string[] = [];
   __setLogSink((l) => lines.push(l));
   try {
-    const backend = makeBackend(genMsgs(20, 1000));
+    const backend = makeBackend(singleTurn(20));
     const { client } = stubClient(async () => ({ job_id: "job_xyz", status: "queued" }));
-    await ingestOnce(rt(statePath, client), backend, "ses_a");
+    await ingestOnce(rt(statePath, client), backend, "ses_a", true);
     const sent = lines.find((l) => l.includes("ingest sent"));
     assert.ok(sent, "a linha de envio deve ser emitida");
     assert.match(sent!, /accepted_not_confirmed=true/, "aceite ≠ processamento no log");
@@ -1798,7 +1836,7 @@ test("adv_l3_log_emitted: o reset do estado é emitido pela rotina (uma vez por 
   __setLogSink((l) => lines.push(l));
   try {
     // Estado ausente: a rotina deve emitir a linha de reset.
-    const backend = makeBackend(genMsgs(5, 1000));
+    const backend = makeBackend(singleTurn(5));
     const { client } = stubClient(async () => ({ job_id: "j" }));
     await runIngest(rt(statePath, client), backend, "ses_a", true);
     const resets = lines.filter((l) => l.includes("estado resetado"));
@@ -1867,7 +1905,10 @@ test("adv_part_json_null_does_not_stick: part `data`=null/JSON escalar não trav
     }
     return [];
   });
-  const read = readBatch(backend, "ses_a", { last_ts: 0, last_id: "" }, 10);
+  const read = readTurn(backend, "ses_a", { last_ts: 0, last_id: "" }, turnLimits({
+    maxMessages: 10,
+    closedByAge: true,
+  }));
   assert.deepEqual(read.last, { last_ts: 1001, last_id: "m2" }, "o cursor avança sobre m1");
   assert.deepEqual(read.messages.map((m) => m.id), ["m2"], "m1 sem texto, m2 lido");
 });
@@ -1891,7 +1932,13 @@ test("adv_message_data_scalar_poison: message `data`=null/escalar avança e repo
     return [];
   });
   const poisoned: string[] = [];
-  const read = readBatch(backend, "ses_a", { last_ts: 0, last_id: "" }, 10, (id) => poisoned.push(id));
+  const read = readTurn(
+    backend,
+    "ses_a",
+    { last_ts: 0, last_id: "" },
+    turnLimits({ maxMessages: 10, closedByAge: true }),
+    (id) => poisoned.push(id),
+  );
   assert.deepEqual(poisoned, ["m1", "m2"], "não-objeto é linha veneno (reportada)");
   assert.deepEqual(read.last, { last_ts: 1002, last_id: "m3" });
 });
@@ -1909,7 +1956,10 @@ test("adv_null_timestamp_not_epoch_zero: time_created NULL não vira 1970", () =
     }
     return [];
   });
-  const read = readBatch(backend, "ses_a", { last_ts: 0, last_id: "" }, 10);
+  const read = readTurn(backend, "ses_a", { last_ts: 0, last_id: "" }, turnLimits({
+    maxMessages: 10,
+    closedByAge: true,
+  }));
   // m1 (ts null) é pulada; m2 é lida com o ts real.
   assert.deepEqual(read.messages.map((m) => m.id), ["m2"]);
   assert.equal(read.messages[0]!.time_created, 1000);
@@ -2137,7 +2187,7 @@ test("s2_hook_dispose_closes_backend: o hook expõe `dispose` que fecha o proved
 });
 
 // ---------------------------------------------------------------------------
-// E4-S3 — session.idle drena tudo (o resto) + message.updated respeita o limiar
+// E4-S3/S7 — session.idle fecha o turno aberto + message.updated só envia fechado
 // ---------------------------------------------------------------------------
 
 /** Roda o dreno completo (`session.idle`) e devolve os corpos enviados. */
@@ -2176,7 +2226,7 @@ test("s3_owner_example_63_20: turno de 63 msgs com teto 20 ⇒ 3 fatias de 20 + 
   }
 });
 
-test("s3_remainder_5: turno de 5 msgs ⇒ 1 fatia de 5 (não fica preso abaixo do limiar)", async () => {
+test("s3_remainder_5: turno de 5 msgs ⇒ 1 fatia de 5 (não fica preso no turno aberto)", async () => {
   const { statePath, cleanup } = tmpState();
   try {
     const backend = makeBackend(

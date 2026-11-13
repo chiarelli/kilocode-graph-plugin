@@ -126,16 +126,6 @@ export interface SessionCursor {
   last_id: string;
 }
 
-/** Resultado de uma leitura do banco em torno do cursor (E4-S7a). */
-export interface ReadBatch {
-  /** Mensagens com texto (user/assistant), na ordem do banco. */
-  messages: IngestMessage[];
-  /** Par `(time_created, id)` do último rolê LIDO (avança o cursor), ou `null`. */
-  last: SessionCursor | null;
-  /** Nº de LINHAS lidas (não só as com texto) — decide o limiar do gatilho. */
-  rows: number;
-}
-
 /**
  * Fatia de um turno, pronta para virar episódio (E4-S7a).
  *
@@ -358,7 +348,7 @@ function reconstructContent(
       continue;
     }
     // `JSON.parse` de `"null"`/`"123"`/`'"x"'` NÃO é um objeto: sem este guard,
-    // `p.type` lançaria `TypeError`, que `readBatch` classificaria como falha
+    // `p.type` lançaria `TypeError`, que `readTurn` classificaria como falha
     // TRANSITÓRIA de leitura (`IngestReadError`) — o cursor nunca avançaria e a
     // linha reprocessaria para sempre (achado da revisão adversarial). Não-objeto
     // é linha de `part` corrompida: pula (é irrecuperável), não trava.
@@ -803,103 +793,6 @@ export function isExhausted(
 ): boolean {
   const rows = readMessagePage(backend, sessionId, cursor, 1);
   return rows.length === 0;
-}
-
-/**
- * @deprecated Leitura por **janela de linhas** (E4-S1). Substituída por
- * `readTurn` na E4-S7; permanece até a S7e para os testes antigos, e será
- * removida quando eles migrarem.
- *
- * **Por que não delega a `readTurn`.** O contrato de parada é outro: esta lê
- * `limit` **linhas**, `readTurn` para na fronteira de turno. Delegar mudaria o
- * resultado de toda fixture 1:1 (`genMsgs`), onde cada `user` abre um turno —
- * os 12 testes que ainda a chamam passariam a ver 2 mensagens em vez de 20.
- * Manter a implementação até a migração da S7e é o único caminho que preserva
- * o verde da cadeia.
- *
- * Lê até `limit` linhas da sessão **após** o cursor, na ordem
- * `(time_created, id)` — sem `OFFSET` (ADR-008). Só user/assistant com texto
- * viram `messages`; o cursor avança sobre o último rolê **lido** (inclusive os
- * sem texto, para não travar o limiar).
- */
-export function readBatch(
-  backend: SqliteBackend,
-  sessionId: string,
-  cursor: SessionCursor,
-  limit: number,
-  onPoison?: (msgId: string) => void,
-): ReadBatch {
-  let rows: DbRow[];
-  try {
-    rows = backend.query(
-      "SELECT id, time_created, data FROM message " +
-        "WHERE session_id = ? " +
-        "AND (time_created > ? OR (time_created = ? AND id > ?)) " +
-        "ORDER BY time_created ASC, id ASC LIMIT ?",
-      [sessionId, cursor.last_ts, cursor.last_ts, cursor.last_id, limit],
-    );
-  } catch (err) {
-    // Leitura do banco falhou (ocupado/WAL): aborta SEM avançar o cursor — o
-    // próximo gatilho relê o mesmo lote (nada é perdido nem enviado).
-    throw new IngestReadError(`leitura de message falhou (${sessionId})`, err);
-  }
-
-  const messages: IngestMessage[] = [];
-  let last: SessionCursor | null = null;
-  for (const row of rows) {
-    const id = typeof row.id === "string" ? row.id : "";
-    // `time_created` é `integer NOT NULL` no banco real, mas `Number(null)===0`
-    // e `Number("")===0` são finitos — um valor ausente viraria epoch 0 e
-    // poluiria o `reference_time` do lote. Só aceita número ou string numérica
-    // (nunca `null`/vazio/booleano). Linha sem ts válido é pulada.
-    const ts = coerceEpoch(row.time_created);
-    if (!id || ts === null) continue;
-
-    const raw = row.data;
-    if (typeof raw !== "string") {
-      // Rolê sem payload textual: não há conteúdo a ler; avança (não trava).
-      last = { last_ts: ts, last_id: id };
-      continue;
-    }
-    let rawParsed: unknown;
-    try {
-      rawParsed = JSON.parse(raw);
-    } catch {
-      // Linha "veneno": o `data` não é JSON. Não é recuperável reprocessando
-      // (o conteúdo é irrecuperável de fato), então o cursor avança — mas é
-      // **registrado**, nunca silencioso.
-      last = { last_ts: ts, last_id: id };
-      onPoison?.(id);
-      continue;
-    }
-    // `"null"`/`"123"`/`'"x"'`/`"[]"` são JSON válido mas não-objeto: sem este
-    // guard, `parsed.role` lançaria `TypeError` FORA do `try` acima, e o cursor
-    // nunca avançaria (linha veneno reprocessada para sempre). Pula e registra.
-    if (rawParsed === null || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
-      last = { last_ts: ts, last_id: id };
-      onPoison?.(id);
-      continue;
-    }
-    const parsed = rawParsed as { role?: unknown; mode?: unknown; summary?: unknown };
-    if (!isIngestRole(parsed.role)) {
-      last = { last_ts: ts, last_id: id };
-      continue;
-    }
-    let content: string;
-    try {
-      content = reconstructContent(backend, id, parsed);
-    } catch (err) {
-      // Os `part` não puderam ser lidos: NÃO avança o cursor (nem marca este
-      // rolê como lido) — a mensagem será relida no próximo gatilho. Lança para
-      // a rotina degradar sem enviar um lote incompleto.
-      throw new IngestReadError(`leitura de part falhou (${msgIdSafe(id)})`, err);
-    }
-    last = { last_ts: ts, last_id: id };
-    if (!content) continue;
-    messages.push({ id, role: parsed.role, content, time_created: ts });
-  }
-
-  return { messages, last, rows: rows.length };
 }
 
 /** ID para mensagem de erro (o próprio id já é string; guarda contra vazio). */
