@@ -151,6 +151,23 @@ Convenções válidas para todas as epics:
 - [x] **E4-S3** — `session.idle` drena tudo + o resto (mesma rotina; trava por sessão)
 - [x] **E4-S4** — Limitações L-1/L-2/L-3 como critério de aceite (decisão do dono)
 - [x] **E4-S5** — Fechamento: E2E real, docs coerentes, zero marcadores
+- [ ] **E4-S6** — **Seleção de sessões no CLI** (spec:
+      [`specs/e4-s6-selecao-ingestao-stories.md`](specs/e4-s6-selecao-ingestao-stories.md)):
+      `--ingest` aceita **lista por espaço** (hoje só o 1º token vale e os demais
+      são descartados em silêncio ⇒ exit 0 falso-sucesso) e **`recent[~N]`**
+      (`recent` ≡ `recent~1` = a mais nova; `recent~3` = as **3 mais recentes
+      no total** — `N` é o TOTAL de sessões; `recent~0` é erro).
+      Seletores (`session_id`s, `recent[~N]`, `--all`) **mutuamente exclusivos**;
+      dedupe por `Set`; validação **tudo-ou-nada** (id inexistente ou de outro
+      workspace ⇒ exit 2, **zero** chamadas e **zero** escrita de estado — a
+      recusa parcial sai do laço); e **ordem sempre da mais antiga para a mais
+      nova** (`time_created ASC`, desempate `id`), qualquer que seja o seletor.
+      - [ ] **E4-S6a** — gramática do `--ingest` no `parseArgs` (consumo até
+        `--*`, `recent[~N]`, exclusividade, erros de token)
+      - [ ] **E4-S6b** — resolução/validação em `src/ingest/targets.ts` +
+        `SessionScope.timeCreated` + comparador único; guarda sai do laço
+      - [ ] **E4-S6c** — fechamento: docs (`src/cli.ts` header, `README`,
+        `src/README`, `ARCHITECTURE` §`ingest/`), typecheck, suite, zero marcadores
 
       **DECIDIDO (2026-10-15):** batch por **VALOR de config** (não por mensagem);
       `reference_time` = **mensagem mais atual do batch**.
