@@ -162,7 +162,7 @@ Convenções válidas para todas as epics:
       workspace ⇒ exit 2, **zero** chamadas e **zero** escrita de estado — a
       recusa parcial sai do laço); e **ordem sempre da mais antiga para a mais
       nova** (`time_created ASC`, desempate `id`), qualquer que seja o seletor.
-      - [ ] **E4-S6a** — gramática do `--ingest` no `parseArgs` (consumo até
+      - [x] **E4-S6a** — gramática do `--ingest` no `parseArgs` (consumo até
         `--*`, `recent[~N]`, exclusividade, erros de token)
       - [ ] **E4-S6b** — resolução/validação em `src/ingest/targets.ts` +
         `SessionScope.timeCreated` + comparador único; guarda sai do laço

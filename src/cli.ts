@@ -64,6 +64,7 @@ import {
   type IngestRuntime,
 } from "./ingest/routine.ts";
 import { INGEST_STATE_REL_PATH } from "./ingest/state.ts";
+import type { IngestSelection } from "./ingest/targets.ts";
 import { createGitPort, type GitPort } from "./index/git.ts";
 import { LOCK_REL_PATH } from "./index/lock.ts";
 import { debug, log, logFatal } from "./logger.ts";
@@ -81,26 +82,43 @@ export interface CliArgs {
   /** Origem do disparo (observabilidade §S6c; ex.: `boot`, `post-commit`). */
   source?: string;
   /**
-   * Sessões do Kilo a ingerir (dreno completo). `--ingest <id>` é repetível
-   * (acumula); `--ingest --all` ingere TODAS as do workspace (da mais antiga
-   * para a mais nova), ignorando ids avulsos. Quando presente, o CLI ingere
-   * SÓ sessões e pula a coleta de código — nunca os dois no mesmo run.
+   * Sessões do Kilo a ingerir (dreno completo). A seleção é **um** dos três
+   * seletores mutuamente exclusivos (E4-S6, união discriminada em
+   * `ingest/targets.ts`): lista de ids, `recent[~N]` (`N` = TOTAL) ou `--all`.
+   * Quando presente, o CLI ingere SÓ sessões e pula a coleta de código — nunca
+   * os dois no mesmo run.
    */
-  ingest?: { ids: string[]; all: boolean };
+  ingest?: IngestSelection;
+}
+
+/**
+ * Mensagem de erro de `recent[~N]` inválido (token exato, §2/§1).
+ */
+function recentInvalid(tok: string): { error: string } {
+  return {
+    error: `recent~N inválido: ${tok} (use recent ou recent~<n>, com n ≥ 1)`,
+  };
 }
 
 /**
  * Faz o parse de `--workspace <dir>`, `--mode <auto|full|incremental>`,
- * `--source <name>`, `--ingest <session_id>` (repetível) e `--all` (só vale
- * com `--ingest`). Devolve `{ error }` em falta/valor inválido — o `main`
- * converte em exit code (nunca lança).
+ * `--source <name>` e `--ingest` (lista por espaço, `recent[~N]` ou `--all`).
+ * Devolve `{ error }` em falta/valor inválido — o `main` converte em exit code
+ * (nunca lança).
+ *
+ * Gramática (§1) e precedência (§6): erros detectados **durante** o laço
+ * (token branco, `recent[~N]` inválido, forma `--ingest=`, `--ingest` sem
+ * valor, `recent`/`--all` duplicados) **vencem** o `--workspace`; os erros de
+ * **fim de parse** (`!workspace`, exclusividade, `--all` sem `--ingest`) o
+ * perdem.
  */
 export function parseArgs(argv: string[]): CliArgs | { error: string } {
   let workspace = "";
   let mode: CliMode = "auto";
   let source: string | undefined;
-  const ingestIds: string[] = [];
-  let ingestAll = false;
+  const ids: string[] = [];
+  let allCount = 0;
+  let recentCount: number | null = null;
   // `--all` rastreia se houve `--ingest` em qualquer posição: `--all` sozinho
   // (sem `--ingest`) é erro de uso.
   let sawIngest = false;
@@ -115,7 +133,7 @@ export function parseArgs(argv: string[]): CliArgs | { error: string } {
     return v;
   };
   for (let i = 0; i < argv.length; i += 1) {
-    const a = argv[i];
+    const a = argv[i] ?? "";
     if (a === "--workspace") {
       const v = valueOf("--workspace", i);
       if (typeof v !== "string") return v;
@@ -134,35 +152,86 @@ export function parseArgs(argv: string[]): CliArgs | { error: string } {
       if (typeof v !== "string") return v;
       source = v;
       i += 1;
+    } else if (a.startsWith("--ingest=")) {
+      // A forma com `=` é ERRO explícito (§1): hoje cairia no ramo de flag
+      // desconhecida e seria descartada em silêncio (a classe "sucesso falso").
+      return {
+        error: "--ingest não aceita a forma --ingest=<valor>; use --ingest <valor>",
+      };
     } else if (a === "--ingest") {
       sawIngest = true;
-      // `--ingest --all`: o `--all` ocupa a posição do valor (é flag, não id).
-      // `--ingest <id>` (repetível): acumula.
-      const next = argv[i + 1];
-      if (next === "--all") {
-        ingestAll = true;
-        i += 1;
-      } else {
-        const v = valueOf("--ingest", i);
-        if (typeof v !== "string") return v;
-        if (!v.trim()) return { error: "--ingest exige um session_id" };
-        ingestIds.push(v);
-        i += 1;
+      let j = i + 1;
+      // (1) Atalho `--ingest --all` (contrato atual preservado). O `--all`
+      // ocupa a posição do valor; contado também aqui (duplicar é erro, §5).
+      if (argv[j] === "--all") {
+        allCount += 1;
+        if (allCount > 1) return { error: "--ingest aceita apenas um --all" };
+        j += 1;
+        // `--all` encerra a lista: token solto depois dele cai em silêncio se
+        // não for erro (§1).
+        const afterAll = argv[j];
+        if (afterAll !== undefined && !afterAll.startsWith("--")) {
+          return { error: `token inesperado após --all: ${afterAll}` };
+        }
+        i = j - 1;
+        continue;
       }
+      // (2) Lista de ids/`recent[~N]` até o próximo `--*`.
+      let consumed = 0;
+      while (j < argv.length && !(argv[j] ?? "").startsWith("--")) {
+        const tok = argv[j] ?? "";
+        if (tok.trim() === "") return { error: "session_id vazio" };
+        const m = /^recent(?:~(\d+))?$/.exec(tok);
+        if (m !== null) {
+          if (recentCount !== null) {
+            return { error: "--ingest aceita apenas um recent[~N] por execução" };
+          }
+          recentCount = m[1] === undefined ? 1 : Number(m[1]);
+          if (!Number.isSafeInteger(recentCount) || recentCount < 1) {
+            return recentInvalid(tok);
+          }
+        } else if (tok.startsWith("recent")) {
+          // `recent`-like inválido tem precedência sobre a busca por id (§1/§9):
+          // um erro de digitação não pode virar "sessão não existe".
+          return recentInvalid(tok);
+        } else {
+          ids.push(tok);
+        }
+        j += 1;
+        consumed += 1;
+      }
+      if (consumed === 0) {
+        return { error: "--ingest exige ao menos um session_id, recent[~N] ou --all" };
+      }
+      i = j - 1;
     } else if (a === "--all") {
-      ingestAll = true;
+      allCount += 1;
+      if (allCount > 1) return { error: "--ingest aceita apenas um --all" };
     }
     // Flags desconhecidas são ignoradas (o script do hook pode repassar "$@").
   }
   if (!workspace) return { error: "--workspace é obrigatório" };
-  if (ingestAll && !sawIngest) {
+  if (allCount >= 1 && !sawIngest) {
     return { error: "--all exige --ingest (--ingest --all)" };
   }
+  const present =
+    (ids.length > 0 ? 1 : 0) + (recentCount !== null ? 1 : 0) + (allCount >= 1 ? 1 : 0);
+  if (present > 1) {
+    return {
+      error:
+        "--ingest aceita apenas um seletor: session_id(s), recent[~N] ou --all " +
+        "(mutuamente exclusivos)",
+    };
+  }
   const base = { workspace, mode, ...(source ? { source } : {}) };
-  const ingest =
-    ingestIds.length > 0 || ingestAll
-      ? { ids: ingestIds, all: ingestAll }
-      : undefined;
+  const ingest: IngestSelection | undefined =
+    allCount >= 1
+      ? { kind: "all" }
+      : recentCount !== null
+        ? { kind: "recent", count: recentCount }
+        : ids.length > 0
+          ? { kind: "ids", ids }
+          : undefined;
   return ingest ? { ...base, ingest } : base;
 }
 
@@ -275,7 +344,7 @@ export async function runCli(args: CliArgs, deps: CliDeps = {}): Promise<number>
  */
 async function runIngestSessions(
   dir: string,
-  ingest: { ids: string[]; all: boolean },
+  ingest: IngestSelection,
   opts: {
     config: ReturnType<typeof loadConfig>;
     client: MemtierClient;
@@ -299,15 +368,24 @@ async function runIngestSessions(
     return 1;
   }
   try {
-    // Alvos: `--all` ⇒ TODAS as do workspace (ordenadas); senão os ids
-    // avulsos (na ordem dada, duplicatas removidas).
-    const targetIds = ingest.all
-      ? listWorkspaceSessions(backend, dir).map((s) => s.id)
-      : [...new Set(ingest.ids)];
+    // S6a: consome a seleção no mínimo. `--all` ⇒ todas as do workspace
+    // (ordenadas); `recent[~N]` ⇒ janela das N mais recentes sobre a lista já
+    // ascendente (S6b move isso para `targets.ts`, junto do clamp e do
+    // resumo); ids ⇒ a ordem do argv (S6b passa a ordenar por `time_created`).
+    const workspaceSessions = () => listWorkspaceSessions(backend, dir);
+    const targetIds =
+      ingest.kind === "all"
+        ? workspaceSessions().map((s) => s.id)
+        : ingest.kind === "recent"
+          ? workspaceSessions()
+              .slice(-ingest.count)
+              .map((s) => s.id)
+          : [...new Set(ingest.ids)];
     if (targetIds.length === 0) {
-      const msg = ingest.all
-        ? `ingest cli: nenhuma sessão do workspace ${dir} para ingerir`
-        : "ingest cli: nenhum session_id informado";
+      const msg =
+        ingest.kind === "ids"
+          ? "ingest cli: nenhum session_id informado"
+          : `ingest cli: nenhuma sessão do workspace ${dir} para ingerir`;
       log(msg);
       reportError(msg);
       return 2;

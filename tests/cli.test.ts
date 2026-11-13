@@ -129,8 +129,8 @@ test("parseArgs_ingest_single: --ingest lê um session_id", () => {
   const p = parseArgs(["--workspace", "/w", "--ingest", "ses_abc123"]);
   assert.ok(!("error" in p));
   assert.deepEqual((p as { ingest?: unknown }).ingest, {
+    kind: "ids",
     ids: ["ses_abc123"],
-    all: false,
   });
 });
 
@@ -145,22 +145,239 @@ test("parseArgs_ingest_multi: --ingest repetido acumula ids", () => {
   ]);
   assert.ok(!("error" in p));
   assert.deepEqual((p as { ingest?: unknown }).ingest, {
+    kind: "ids",
     ids: ["ses_a", "ses_b"],
-    all: false,
   });
 });
 
 test("parseArgs_ingest_all: --ingest --all marca lote total", () => {
   const p = parseArgs(["--workspace", "/w", "--ingest", "--all"]);
   assert.ok(!("error" in p));
-  assert.deepEqual((p as { ingest?: unknown }).ingest, {
-    ids: [],
-    all: true,
-  });
-  // Ordem inversa também vale.
+  assert.deepEqual((p as { ingest?: unknown }).ingest, { kind: "all" });
+  // `--all` duplicado é erro (§5) — o segundo caso do teste antigo migra.
   const q = parseArgs(["--workspace", "/w", "--all", "--ingest", "--all"]);
-  assert.ok(!("error" in q));
-  assert.equal((q as { ingest?: { all: boolean } }).ingest?.all, true);
+  assert.ok("error" in q);
+  assert.match((q as { error: string }).error, /apenas um --all/);
+});
+
+test("parseArgs_ingest_list: --ingest consome todos os tokens até o próximo --*", () => {
+  const p = parseArgs(["--workspace", "/w", "--ingest", "a", "b", "c"]);
+  assert.ok(!("error" in p));
+  assert.deepEqual((p as { ingest?: unknown }).ingest, {
+    kind: "ids",
+    ids: ["a", "b", "c"],
+  });
+});
+
+test("parseArgs_ingest_list_stops_at_flag: lista para no próximo --*", () => {
+  const p = parseArgs([
+    "--workspace",
+    "/w",
+    "--ingest",
+    "a",
+    "b",
+    "--mode",
+    "full",
+  ]);
+  assert.ok(!("error" in p));
+  assert.deepEqual((p as { ingest?: unknown }).ingest, {
+    kind: "ids",
+    ids: ["a", "b"],
+  });
+  assert.equal((p as { mode: string }).mode, "full");
+});
+
+test("parseArgs_ingest_list_repeated: flag repetida acumula a lista", () => {
+  const p = parseArgs([
+    "--workspace",
+    "/w",
+    "--ingest",
+    "a",
+    "b",
+    "--ingest",
+    "c",
+  ]);
+  assert.ok(!("error" in p));
+  assert.deepEqual((p as { ingest?: unknown }).ingest, {
+    kind: "ids",
+    ids: ["a", "b", "c"],
+  });
+});
+
+test("parseArgs_ingest_recent: recent e recent~N (N = TOTAL de sessões)", () => {
+  const cases: Array<[string, number]> = [
+    ["recent", 1],
+    ["recent~1", 1],
+    ["recent~3", 3],
+    ["recent~01", 1],
+    ["recent~007", 7],
+  ];
+  for (const [tok, count] of cases) {
+    const p = parseArgs(["--workspace", "/w", "--ingest", tok]);
+    assert.ok(!("error" in p), tok);
+    assert.deepEqual((p as { ingest?: unknown }).ingest, {
+      kind: "recent",
+      count,
+    });
+  }
+});
+
+test("parseArgs_ingest_recent_zero_invalid: recent~0 é erro (n ≥ 1)", () => {
+  const p = parseArgs(["--workspace", "/w", "--ingest", "recent~0"]);
+  assert.ok("error" in p);
+  assert.match((p as { error: string }).error, /recent~N inválido/);
+});
+
+test("parseArgs_ingest_recent_invalid: formas recent~ inválidas são erro", () => {
+  for (const tok of [
+    "recent~",
+    "recent~abc",
+    "recent~-1",
+    "recent~3x",
+    "recent~99999999999999999999",
+  ]) {
+    const p = parseArgs(["--workspace", "/w", "--ingest", tok]);
+    assert.ok("error" in p, tok);
+    assert.match((p as { error: string }).error, /recent~N inválido/, tok);
+  }
+});
+
+test("parseArgs_ingest_recent_twice: dois recent[~N] ⇒ erro", () => {
+  for (const args of [
+    ["--ingest", "recent~2", "recent~3"],
+    ["--ingest", "recent", "recent"],
+  ]) {
+    const p = parseArgs(["--workspace", "/w", ...args]);
+    assert.ok("error" in p, args.join(" "));
+    assert.match(
+      (p as { error: string }).error,
+      /apenas um recent\[~N\]/,
+      args.join(" "),
+    );
+  }
+});
+
+test("parseArgs_ingest_all_twice: --all duplicado ⇒ erro", () => {
+  for (const args of [
+    ["--ingest", "--all", "--all"],
+    ["--all", "--ingest", "--all"],
+  ]) {
+    const p = parseArgs(["--workspace", "/w", ...args]);
+    assert.ok("error" in p, args.join(" "));
+    assert.match((p as { error: string }).error, /apenas um --all/);
+  }
+});
+
+test("parseArgs_ingest_exclusive: combinações de seletores ⇒ erro", () => {
+  const cases = [
+    ["--ingest", "ses_a", "--ingest", "recent"],
+    ["--ingest", "ses_a", "--ingest", "--all"],
+    ["--ingest", "recent", "--ingest", "--all"],
+    ["--ingest", "ses_a", "recent", "--all"],
+  ];
+  for (const args of cases) {
+    const p = parseArgs(["--workspace", "/w", ...args]);
+    assert.ok("error" in p, args.join(" "));
+    assert.match((p as { error: string }).error, /apenas um seletor/);
+  }
+});
+
+test("parseArgs_ingest_cross_flag_accumulation: --ingest a --ingest recent ⇒ erro", () => {
+  const p = parseArgs([
+    "--workspace",
+    "/w",
+    "--ingest",
+    "a",
+    "--ingest",
+    "recent",
+  ]);
+  assert.ok("error" in p);
+  assert.match((p as { error: string }).error, /apenas um seletor/);
+});
+
+test("parseArgs_ingest_equals_form: --ingest=<valor> é erro explícito", () => {
+  for (const args of [
+    ["--ingest=ses_a"],
+    ["--workspace", "/w", "--ingest=ses_a"],
+    ["--workspace", "/w", "--mode", "auto", "--ingest=ses_a"],
+  ]) {
+    const p = parseArgs(args);
+    assert.ok("error" in p, args.join(" "));
+    assert.match(
+      (p as { error: string }).error,
+      /não aceita a forma --ingest=/,
+      args.join(" "),
+    );
+  }
+});
+
+test("parseArgs_ingest_prefix_collision: recent-like inválido precede a busca por id", () => {
+  for (const tok of ["recently", "recent_x"]) {
+    const p = parseArgs(["--workspace", "/w", "--ingest", tok]);
+    assert.ok("error" in p, tok);
+    assert.match((p as { error: string }).error, /recent~N inválido/, tok);
+  }
+});
+
+test("parseArgs_ingest_all_with_trailing_id: token após --all ⇒ erro", () => {
+  const p = parseArgs(["--workspace", "/w", "--ingest", "--all", "ses_x"]);
+  assert.ok("error" in p);
+  assert.match((p as { error: string }).error, /token inesperado após --all: ses_x/);
+});
+
+test("parseArgs_ingest_blank_in_window: token branco na janela ⇒ erro", () => {
+  const p = parseArgs(["--workspace", "/w", "--ingest", "a", "  "]);
+  assert.ok("error" in p);
+  assert.match((p as { error: string }).error, /session_id vazio/);
+});
+
+test("parseArgs_ingest_blank_outside_ignored: token branco fora da janela ⇒ ignorado", () => {
+  const p = parseArgs(["--workspace", "/w", "  ", "--mode", "auto"]);
+  assert.ok(!("error" in p));
+  assert.equal((p as { workspace: string }).workspace, "/w");
+});
+
+test("parseArgs_ingest_lone_dashdash: -- encerra a janela; resto é ignorado", () => {
+  const p = parseArgs(["--workspace", "/w", "--ingest", "a", "--", "b"]);
+  assert.ok(!("error" in p));
+  assert.deepEqual((p as { ingest?: unknown }).ingest, {
+    kind: "ids",
+    ids: ["a"],
+  });
+});
+
+test("parseArgs_ingest_single_dash_is_id: -a é id dentro da janela", () => {
+  const p = parseArgs(["--workspace", "/w", "--ingest", "-a"]);
+  assert.ok(!("error" in p));
+  assert.deepEqual((p as { ingest?: unknown }).ingest, {
+    kind: "ids",
+    ids: ["-a"],
+  });
+});
+
+test("parseArgs_ingest_workspace_error_wins: erro de fim de parse perde para !workspace", () => {
+  // `--ingest a --all` ⇒ exclusividade é erro de FIM de parse.
+  const p = parseArgs(["--ingest", "a", "--all"]);
+  assert.ok("error" in p);
+  assert.match((p as { error: string }).error, /--workspace é obrigatório/);
+});
+
+test("parseArgs_ingest_inline_error_beats_workspace: erro inline vence !workspace", () => {
+  const cases = [
+    ["--ingest", ""],
+    ["--ingest", "recent~0"],
+    ["--ingest", "recent", "recent"],
+    ["--all", "--all", "--ingest", "a"],
+  ];
+  for (const args of cases) {
+    const p = parseArgs(args);
+    assert.ok("error" in p, args.join(" "));
+    assert.doesNotMatch(
+      (p as { error: string }).error,
+      /--workspace é obrigatório/,
+      args.join(" "),
+    );
+  }
 });
 
 test("parseArgs_ingest_all_needs_ingest: --all sozinho ⇒ erro", () => {
@@ -729,7 +946,7 @@ test("cli_ingest_same_workspace: sessão do workspace ⇒ drena (exit 0)", async
   // O backend fake espelha o vínculo real: a sessão pertence a ESTE `ws`.
   const { calls, deps } = ingestDeps({}, { project_id: "proj-ws", directory: ws, worktree: ws });
   const code = await runCli(
-    { workspace: ws, mode: "auto", ingest: { ids: ["ses_a"], all: false } },
+    { workspace: ws, mode: "auto", ingest: { kind: "ids", ids: ["ses_a"] } },
     deps,
   );
   assert.equal(code, 0);
@@ -750,7 +967,7 @@ test("cli_ingest_multi: vários ids ⇒ drena todos em ordem (exit 0)", async ()
     ]),
   });
   const code = await runCli(
-    { workspace: ws, mode: "auto", ingest: { ids: ["ses_a", "ses_b", "ses_a"], all: false } },
+    { workspace: ws, mode: "auto", ingest: { kind: "ids", ids: ["ses_a", "ses_b", "ses_a"] } },
     deps,
   );
   assert.equal(code, 0);
@@ -778,7 +995,7 @@ test("cli_ingest_mixed: lote com alheia ⇒ pula a alheia, drena a própria (exi
     ]),
   });
   const code = await runCli(
-    { workspace: ws, mode: "auto", ingest: { ids: ["ses_a", "ses_x"], all: false } },
+    { workspace: ws, mode: "auto", ingest: { kind: "ids", ids: ["ses_a", "ses_x"] } },
     deps,
   );
   assert.equal(code, 0, "recusa parcial não aborta o lote");
@@ -807,7 +1024,7 @@ test("cli_ingest_all: --all drena da mais antiga para a mais nova", async () => 
     ]),
   });
   const code = await runCli(
-    { workspace: ws, mode: "auto", ingest: { ids: [], all: true } },
+    { workspace: ws, mode: "auto", ingest: { kind: "all" } },
     deps,
   );
   assert.equal(code, 0);
@@ -827,7 +1044,7 @@ test("cli_ingest_all_empty: --all sem sessões no workspace ⇒ exit 2", async (
   );
   const { calls, deps } = ingestDeps({ ingestBackend: sessionsBackend([]) });
   const code = await runCli(
-    { workspace: ws, mode: "auto", ingest: { ids: [], all: true } },
+    { workspace: ws, mode: "auto", ingest: { kind: "all" } },
     deps,
   );
   assert.equal(code, 2);
@@ -845,7 +1062,7 @@ test("cli_ingest_unknown: sessão inexistente sozinha ⇒ pulada, exit 0", async
     ingestBackend: fakeBackend(() => []),
   });
   const code = await runCli(
-    { workspace: ws, mode: "auto", ingest: { ids: ["ses_nope"], all: false } },
+    { workspace: ws, mode: "auto", ingest: { kind: "ids", ids: ["ses_nope"] } },
     deps,
   );
   assert.equal(code, 0, "lote só com recusadas conclui sem ingerir");
@@ -869,7 +1086,7 @@ test("cli_ingest_prefix_attack: /ws-evil não casa /ws (pulada, exit 0)", async 
     }),
   });
   const code = await runCli(
-    { workspace: ws, mode: "auto", ingest: { ids: ["ses_evil"], all: false } },
+    { workspace: ws, mode: "auto", ingest: { kind: "ids", ids: ["ses_evil"] } },
     { ...deps, loadConfigState: () => ({}) } as never,
   );
   assert.equal(code, 0, "prefixo ingênuo não pode vazar sessão alheia");
