@@ -102,7 +102,16 @@ export interface RunIndexerOptions {
   loadIgnores?: boolean;
   /** Range do incremental (S4). */
   gitRange?: { from: string; to: string };
-  /** Timeout do job (ms); estouro ⇒ encerra e devolve o que veio. */
+  /**
+   * Teto de **inatividade** do job (ms): o timer é rearmado a cada evento lido.
+   * Estouro ⇒ encerra e devolve o que veio. `0` desliga o teto.
+   *
+   * Não é teto de duração. Um full de repositório grande pode levar horas e
+   * continuar saudável; o valor antigo (`300_000` fixo, não configurável) matava
+   * esse job no meio e o coletor descartava o stream sem sincronizar — o grafo
+   * nunca era populado. Silêncio é o único sinal confiável de travamento (o
+   * indexer emite eventos continuamente enquanto trabalha).
+   */
   jobTimeoutMs?: number;
   /**
    * Backpressure enviado em `options.backpressure`. `false` ⇒ não envia (o
@@ -182,7 +191,13 @@ export function jobErrorFromEvent(event: IndexerEvent): IndexerJobError | null {
   return { code, message, recoverable: payload.recoverable === true };
 }
 
-const DEFAULT_JOB_TIMEOUT_MS = 300_000;
+/**
+ * Silêncio que caracteriza travamento. 300 s é folgado: entre dois eventos de um
+ * indexer saudável há milissegundos; um único arquivo gigante pode levar alguns
+ * segundos antes do 1º chunk. Um full longo NÃO estoura este teto — ele é
+ * rearmado a cada evento.
+ */
+const DEFAULT_JOB_IDLE_TIMEOUT_MS = 300_000;
 
 /** Monta o comando JSONL do job (payload do probe/spec §2) + o `job_id`. */
 export function buildCommand(
@@ -306,7 +321,7 @@ export async function runIndexer(
   const streaming = typeof opts.onEvent === "function";
   let eventCount = 0;
   const { line, jobId } = buildCommand(opts.mode, opts.repoRoot, opts);
-  const timeoutMs = opts.jobTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS;
+  const idleTimeoutMs = opts.jobTimeoutMs ?? DEFAULT_JOB_IDLE_TIMEOUT_MS;
 
   return new Promise<RunIndexerResult>((resolve) => {
     let child: ChildProcess;
@@ -322,8 +337,13 @@ export async function runIndexer(
       child = usingNice
         ? spawn("nice", [`-n`, String(nice), bin], {
             stdio: ["pipe", "pipe", "pipe"],
+            // Grupo próprio: `SIGKILL` no líder não mata os netos (um `git`
+            // spawnado pelo indexer, ou o `sleep` de um wrapper). Sem isto, um
+            // job encerrado por timeout deixa filhos órfãos segurando o pipe e o
+            // runner não sai (`close` nunca vem).
+            detached: true,
           })
-        : spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"] });
+        : spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"], detached: true });
     } catch (err) {
       // Binário inexistente/ não-executável: não é erro fatal (FR-306).
       const reason = err instanceof Error ? err.message : String(err);
@@ -343,15 +363,41 @@ export async function runIndexer(
     let jobError: IndexerJobError | null = null;
     /** Eventos desde o último `ack` — o que o consumidor REALMENTE drenou. */
     let unacked = 0;
+    // Timers: `idle` é rearmado a cada linha lida. Declarado antes de `finish`
+    // (que o limpa).
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    /** Rearma o relógio de silêncio. Um full longo que emite eventos nunca morre. */
+    const armIdle = (): void => {
+      if (idleTimeoutMs <= 0) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        // Propaga o erro corrente: um erro fatal sem `job_completed` (ex.:
+        // `INVALID_PAYLOAD`, que faz early-return e deixa o processo vivo)
+        // chega aqui — omiti-lo reintroduziria o wipe do grafo no modo full.
+        finishWithError(`silêncio do indexer (${idleTimeoutMs}ms sem eventos)`);
+      }, idleTimeoutMs);
+      // Não segura o event loop: o job já foi resolvido por `close`/`error` e o
+      // timer pendente faria o processo do CLI (e o hook) esperarem até o teto.
+      idleTimer.unref?.();
+    };
     const finish = (result: RunIndexerResult): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (idleTimer) clearTimeout(idleTimer);
       guard?.stop();
       rl.close();
       try {
         // SIGCONT antes do SIGKILL: um processo em SIGSTOP ignoraria o SIGKILL.
         if (guard?.status().paused) child.kill("SIGCONT");
+        // Mata o GRUPO (`-pid`): o `SIGKILL` no líder deixa os netos vivos, e um
+        // filho segurando o stdout mantém o pipe aberto — o runner não sai.
+        if (child.pid && process.platform !== "win32") {
+          try {
+            process.kill(-child.pid, "SIGKILL");
+          } catch {
+            // Grupo já vazio (nada a matar).
+          }
+        }
         child.kill("SIGKILL");
       } catch {
         // Processo já morto.
@@ -373,12 +419,8 @@ export async function runIndexer(
       });
     };
 
-    const timer = setTimeout(() => {
-      // Timeout também propaga o erro corrente: um erro fatal sem `job_completed`
-      // (ex.: `INVALID_PAYLOAD`, que faz early-return e deixa o processo vivo)
-      // chega aqui — omiti-lo reintroduziria o wipe do grafo no modo full.
-      finishWithError(`timeout do job (${timeoutMs}ms)`);
-    }, timeoutMs);
+    // Arma já: o 1º evento pode demorar (varredura inicial do indexer).
+    armIdle();
 
     child.on("error", (err) => {
       log(`collect: indexer falhou (${err.message}); seguindo sem coleta`);
@@ -410,6 +452,8 @@ export async function runIndexer(
     rl.on("line", (raw) => {
       const ev = parseLine(raw);
       if (!ev) return;
+      // Qualquer evento VÁLIDO é prova de vida: rearma o relógio de silêncio.
+      armIdle();
       eventCount += 1;
       // Só eventos que ENTRAM na fila do indexer contam para o ack
       // (`chunk_emitted`/`import_edge`/`call_edge`); `pause`/`resume`/`job_*`

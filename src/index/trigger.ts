@@ -63,12 +63,17 @@ export function decideTrigger(
 }
 
 /**
- * Gate do sentinela (§3): um **incremental** só pode iniciar se o sentinela
- * `graph-ready` existir (o full inicial já concluiu). O full do 1º uso **não** é
- * gated — é ele quem cria o sentinela. Pura: recebe a decisão e o estado do
- * sentinela, devolve `true` quando deve aguardar (não rodar).
+ * Sentinela `graph-ready` como **sinal de auto-reparo** (§3). Um incremental
+ * decidido sem o sentinela indica estado inconsistente (manifest preenchido,
+ * sentinela perdido). Devolve `true` quando a coleta deve **cair para full** em
+ * vez de abortar: o full reescreve o manifest e rearma o sentinela no mesmo
+ * ciclo. Pura: recebe a decisão e o estado do sentinela.
+ *
+ * Antes esta função decidia *aguardar* (abortar). O aborto era terminal — o
+ * trigger nunca mais devolvia `full` com manifest preenchido, então o sentinela
+ * nunca nascia e o grafo congelava em silêncio.
  */
-export function shouldWaitForReady(
+export function needsFullFallback(
   decision: TriggerDecision,
   ready: boolean,
 ): boolean {

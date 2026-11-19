@@ -33,7 +33,7 @@ import {
   procMemoryReaders,
   type EffectiveIndexBudget,
 } from "../index/budget.ts";
-import { decideTrigger, type TriggerDecision } from "../index/trigger.ts";
+import { decideTrigger, needsFullFallback, type TriggerDecision } from "../index/trigger.ts";
 import { join } from "node:path";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { chunkingFingerprint, type ChunkingOptions, type SyncResult } from "../types.ts";
@@ -42,6 +42,12 @@ import { chunkingFingerprint, type ChunkingOptions, type SyncResult } from "../t
 export interface CollectConfig {
   enabled: boolean;
   indexer_bin: string;
+  /**
+   * Teto de **silêncio** do job do indexer (ms), rearmado a cada evento. Não é
+   * teto de duração: um full de repositório grande pode levar horas e continuar
+   * saudável. `undefined` ⇒ default do runner (300 s); `0` desliga.
+   */
+  job_idle_timeout_ms?: number;
   /**
    * Fonte de arquivos via git (`load_ignores`). Ausente/`false` ⇒ varre tudo.
    * Quando `true`, o indexer exige git + repositório (senão `GIT_UNAVAILABLE`).
@@ -109,10 +115,12 @@ export interface CollectRuntime {
    */
   onFullComplete?: () => void;
   /**
-   * Estado do sentinela `graph-ready` (§3). Presente ⇒ um **incremental** só roda
-   * se `ready()` for `true`; caso contrário a coleta é abortada com log (o full
-   * inicial ainda não concluiu). O `full` do 1º uso **não** é gated — é quem cria
-   * o sentinela. Ausente ⇒ sem gate (testes unitários, boot legado).
+   * Estado do sentinela `graph-ready` (§3). Presente e `false` com modo
+   * `incremental` ⇒ a coleta **cai para `full`** (auto-reparo), porque o
+   * sentinela ausente com manifest preenchido é um estado terminal: o trigger
+   * nunca mais decide `full` e o sentinela nunca nasce. O full reescreve o
+   * manifest e rearma o sentinela no mesmo ciclo. Ausente ⇒ sem verificação
+   * (testes unitários, boot legado).
    */
   ready?: () => boolean;
   /**
@@ -477,26 +485,30 @@ async function collectUnderLock(
   if (trigger.mode === "incremental" && trigger.gitRange && headSha) {
     trigger.gitRange = { from: trigger.gitRange.from, to: headSha };
   }
-  const mode: IndexMode = trigger.mode;
-
-  // Gate do sentinela (§3): só arma o incremental DEPOIS do full inicial. Um
-  // commit durante o full inicial não pode disparar um segundo full
-  // concorrente — o sentinela fecha essa corrida.
-  if (mode === "incremental" && rt.ready && !rt.ready()) {
+  // Sentinela (§3) como SINAL, não como bloqueio. Sem `graph-ready` o
+  // incremental nunca rodaria — e como o trigger só decide `full` com manifest
+  // vazio ou HEAD não-ancestral, um manifest preenchido + sentinela perdido é um
+  // estado TERMINAL: o grafo congela para sempre, sem sinal em
+  // `graph-failed.json` (o skip acontecia antes de `writeFailure`). Medido neste
+  // workspace: 39 commits de atraso, todo post-commit saindo bloqueado pelo
+  // sentinela ausente.
+  //
+  // Correção: cair para `full`. É caro uma vez, mas auto-repara o estado — o
+  // sync reescreve o manifest e `onFullComplete` rearma o sentinela no MESMO
+  // ciclo. A corrida que o sentinela fechava (commit durante o full inicial)
+  // continua coberta pela trava cross-process (§3b): o 2º processo espera o lock
+  // e desiste com log, nunca roda um full concorrente.
+  if (needsFullFallback(trigger, rt.ready ? rt.ready() : true)) {
     log(
-      formatCollectLine({
-        source: rt.source,
-        mode,
-        trigger: rt.forceMode,
-        indexerMs: 0,
-        files: 0,
-        edges: 0,
-        removed: 0,
-        skip: "aguardando sync inicial",
-      }),
+      `collect: sentinela graph-ready ausente com manifest ` +
+        `preenchido; caindo para full (auto-reparo)`,
     );
-    return null;
+    trigger.mode = "full";
+    // O range do incremental não descreve um full: descartá-lo evita que um
+    // `git_range` obsoleto vá no payload de `index_path`.
+    trigger.gitRange = undefined;
   }
+  const mode: IndexMode = trigger.mode;
 
   // Orçamento efetivo: pico de RAM = f(budget), não do tamanho do repo.
   const budget = resolveBudget(rt.cfg);
@@ -557,9 +569,13 @@ async function collectUnderLock(
       // `num_cpus`, e sem limites o chunk de 9 MB é parseado inteiro).
       maxConcurrency: budget.maxConcurrency,
       limits: budget.limits,
-      // No Windows não há SIGSTOP/SIGCONT: a guarda fica desligada.
+      // CPU guard: no Windows não há SIGSTOP/SIGCONT, então fica desligada.
       cpuGuard:
         process.platform === "win32" ? false : rt.cfg.cpu_guard,
+      // Teto de SILÊNCIO do indexer (rearmado a cada evento). Um full longo é
+      // legítimo; só a ausência de eventos indica travamento. `undefined` ⇒
+      // default do runner; `0` desliga.
+      jobTimeoutMs: rt.cfg.job_idle_timeout_ms,
       // Runner de produção faz streaming direto para o spool.
       onEvent: (ev) => spool.write(ev),
     });
@@ -726,8 +742,8 @@ async function collectUnderLock(
     const newHead = git ? headSha : await currentHead(rt.repoRoot);
     state.save(merged, newHead, currentFingerprint);
     // Full concluído ⇒ arma o incremental: o CLI escreve o sentinela
-    // `graph-ready` (§3). É o full inicial quem o cria; o incremental só roda
-    // com ele presente.
+    // `graph-ready` (§3). Vale também para o full de AUTO-REPARO (sentinela
+    // perdido com manifest preenchido): o estado se conserta no mesmo ciclo.
     if (mode === "full") rt.onFullComplete?.();
     clearFailure(rt.repoRoot);
     return sync;

@@ -392,20 +392,40 @@ test("parseArgs_ingest_empty: valor vazio ⇒ erro", () => {
 
 // --- Sentinela (§3) --------------------------------------------------------
 
-test("cli_aborts_without_ready: incremental sem graph-ready ⇒ não roda, null", async () => {
-  let ran = false;
+test("cli_sentinel_missing_falls_back_to_full: incremental sem graph-ready ⇒ full, auto-reparo", async () => {
+  const modes: string[] = [];
+  let readyCalls = 0;
+  const st = memState({ files: ["src/a.rs"], last_git_head: "abc" });
   const rt = runtime({
     run: async (opts) => {
-      ran = true;
-      assert.equal(opts.mode, "incremental");
-      return { events: [], skipped: false };
+      modes.push(opts.mode);
+      return { events: [chunkEvent("src/a.rs", "a1")], skipped: false };
+    },
+    state: st,
+    git: fakeGit(),
+    ready: () => false,
+    onFullComplete: () => void (readyCalls += 1),
+  });
+  const result = await collectCode(rt);
+  assert.ok(result, "o auto-reparo sincroniza (não retorna null)");
+  assert.deepEqual(modes, ["full"], "cai para full em vez de abortar");
+  assert.equal(readyCalls, 1, "o full de reparo rearma o sentinela");
+  assert.equal(st.saved.length, 1, "manifest reescrito no mesmo ciclo");
+});
+
+test("cli_sentinel_missing_no_git_range: full de reparo não manda git_range", async () => {
+  let gitRange: unknown = "unset";
+  const rt = runtime({
+    run: async (opts) => {
+      gitRange = opts.gitRange;
+      return { events: [chunkEvent("src/a.rs", "a1")], skipped: false };
     },
     state: memState({ files: ["src/a.rs"], last_git_head: "abc" }),
     git: fakeGit(),
     ready: () => false,
   });
-  assert.equal(await collectCode(rt), null);
-  assert.equal(ran, false, "não deve spawnar o indexer antes do full inicial");
+  await collectCode(rt);
+  assert.equal(gitRange, undefined, "index_path não aceita range de incremental");
 });
 
 test("cli_incremental_runs_when_ready: incremental com graph-ready ⇒ roda", async () => {

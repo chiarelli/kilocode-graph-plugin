@@ -286,7 +286,20 @@ export interface Config {
   code_index: {
     enabled: boolean;
     indexer_bin: string;
-    /** Timeout por request de sync (ms). Default 120000 (embedding é lento). */
+    /**
+     * Teto de **silêncio** do job do indexer (ms), rearmado a cada evento.
+     * Default 300000. `0` desliga. NÃO é teto de duração: um full de repositório
+     * grande pode levar horas e continuar saudável — só o silêncio indica
+     * travamento (um teto fixo de 300 s matava esse job no meio).
+     */
+    job_idle_timeout_ms: number;
+    /**
+     * Timeout por request de sync HTTP (ms). Default `0` = **sem teto**: a
+     * ingestão inicial de um repositório grande pode levar mais que qualquer
+     * valor fixo enquanto o servidor gera embeddings, e abortar no meio só
+     * descarta trabalho já feito (o servidor é idempotente, mas o lote inteiro
+     * é reenviado). Defina um teto explícito se o servidor puder ficar pendurado.
+     */
     sync_timeout_ms: number;
     /**
      * Fonte de arquivos via git (`git ls-files --exclude-standard`), honrando o

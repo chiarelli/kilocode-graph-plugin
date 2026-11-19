@@ -75,17 +75,31 @@ plugin × o manifest **em disco** do CLI) e a divisão de escrita no fim de um s
 **Não** serializa invocações concorrentes — são **processos SO separados**; a
 serialização é a §3.
 
-### 3. Sentinela `.kilo/graph-ready` + trava cross-process — o gate e o mutex
+### 3. Sentinela `.kilo/graph-ready` + trava cross-process — o sinal e o mutex
 
 Como o CLI é o único escritor (§2), o **boot invoca o CLI em `auto`**; ao concluir
-o full com sucesso, **o CLI escreve** `<ws>/.kilo/graph-ready`. O CLI **só inicia
-um incremental** se o sentinela existir; sem ele, loga `aguardando sync inicial` e
-sai com 0. Isso evita spawnar o indexer enquanto o full inicial ainda corre.
+o full com sucesso, **o CLI escreve** `<ws>/.kilo/graph-ready`.
 
-Mas o sentinela **não basta**: boot e post-commit são **processos SO distintos**
-(o plugin spawna o CLI; o git spawna o CLI). Duas invocações concorrentes escrevem
-o mesmo manifest sem coordenação. A serialização é uma **trava cross-process**
-em torno da seção crítica **load manifest → index → sync → save**.
+O sentinela é um **sinal de auto-reparo**, não um portão. Se um incremental é
+decidido sem o sentinela (manifest preenchido, sentinela perdido — p.ex. um
+`git clean -xfd` que apagou só ele), a coleta **cai para `full`**: o sync reescreve
+o manifest e rearma o sentinela no mesmo ciclo, com log
+`collect: sentinela graph-ready ausente com manifest preenchido; caindo para full`.
+
+O portão anterior (abortar com `aguardando sync inicial`) era um **estado
+terminal**: o trigger só devolve `full` com manifest vazio ou HEAD não-ancestral,
+então o sentinela nunca mais nascia e o grafo congelava em silêncio — sem sinal em
+`graph-failed.json`, porque o skip acontecia antes do `writeFailure`. Medido neste
+workspace: 39 commits de atraso e 100% dos post-commit recentes sem sync.
+
+A corrida que o sentinela fechava (commit durante o full inicial) continua coberta
+pela trava cross-process abaixo: o 2º processo espera o lock e desiste com log,
+nunca roda um full concorrente.
+
+Boot e post-commit são **processos SO distintos** (o plugin spawna o CLI; o git
+spawna o CLI). Duas invocações concorrentes escrevem o mesmo manifest sem
+coordenação. A serialização é uma **trava cross-process** em torno da seção
+crítica **load manifest → index → sync → save**.
 
 > **A trava em memória do repo NÃO serve aqui.** (`withWorkspaceLock`,
 > `src/ingest/routine.ts:81` é um `Map<string, Promise>` — serializa chamadas no
@@ -170,6 +184,8 @@ gatilho é o commit). É a limitação já documentada (FR-507) — mantida.
   usuário além do caminho do workspace.
 - **Deleção ainda depende do manifest** estar correto; um manifest perdido força
   `full` (correto, mas caro).
+- **Sentinela perdido custa um full.** O auto-reparo troca "grafo congelado em
+  silêncio" por "um full desnecessário" — caro, mas converge em um ciclo.
 
 ## Alternativas descartadas
 
@@ -181,6 +197,10 @@ gatilho é o commit). É a limitação já documentada (FR-507) — mantida.
   CLI; menos robusto pós-re-clone e duplica resolução. Escolhido o standalone.
 - **Sem sentinela (abortar se o manifest estiver vazio)** — perderia um commit
   feito durante o full inicial (a corrida), sem recuperação até o próximo commit.
+- **Portão do sentinela (abortar o incremental sem `graph-ready`)** — descartado
+  por ser terminal: com manifest preenchido o trigger nunca devolve `full`, o
+  sentinela nunca nasce e o grafo congela em silêncio. Substituído pelo fallback
+  para `full`; a corrida continua coberta pela trava cross-process.
 - **Serializar com a trava em memória do repo (`withWorkspaceLock`)** — não cobre
   dois processos Node (boot e git são processos distintos). Inútil aqui.
 - **Watcher/`fs.watch`/polling do HEAD** — novo subsistema, custo contínuo e

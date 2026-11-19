@@ -65,7 +65,8 @@ class MemtierClient {
 // identidade (`workspace`/`program`) vem do construtor; `max_tokens` é o
 // orçamento A1 no servidor. Erros HTTP viram tipos (AuthError 401/403,
 // InfraError 503) — o hook degrada, não propaga. `syncCode` faz fallback 422
-// (reenvia sem arestas) e usa `sync_timeout_ms` (default 120000). `searchCode`
+// (reenvia sem arestas) e usa `sync_timeout_ms` (default 0 = sem teto; um lote
+// da ingestão inicial pode levar minutos gerando embeddings). `searchCode`
 // fatia `limit` em 50 (MAX_SEARCH_LIMIT) e CORTA `query` em 512 chars
 // (MAX_QUERY_LENGTH — acima disso a rota de código responde 422 e o turno
 // perderia a injeção; o `recall` trunca no servidor, o código não). O corte é
@@ -84,7 +85,7 @@ buildSyncBody(events, identity, opts?): { workspace, program, files, edges }
 resolveEdges(imports, calls, files): CodeEdge[]           // alvo E origem existem, senão descarta
 loadManifest/saveManifest/removedFiles/mergeManifest      // estado por workspace (atômico); tmp por PID
 decideTrigger(manifest, { isAncestor? }): { mode, gitRange? }  // full no 1º uso; incremental só se ancestral (§4)
-shouldWaitForReady(decision, ready): boolean              // gate do sentinela `graph-ready` (§3)
+needsFullFallback(decision, ready): boolean               // sentinela ausente ⇒ cai para full (auto-reparo, §3)
 createGitPort(exec?): GitPort   // HEAD/isAncestor/deletedFiles/hooksDir (injetável)
 acquireLock({ path, … }): Promise<LockHandle|null>  // flock(2) sob Bun (kernel libera na morte; sem lock órfão) + fallback O_EXCL sob Node
 installHooks({ repoRoot, cliPath, git, io? }): InstallHooksResult  // idempotente, sem core.hooksPath
@@ -116,7 +117,8 @@ runCli(args, deps?): Promise<number>   // exit code; nunca lança
 ```ts
 collectCode(rt): Promise<SyncResult|null>   // decide trigger, roda, monta body, sincroniza
 // `rt.git` habilita guarda de ancestralidade + removidos no incremental; `rt.lockPath`
-// serializa entre processos; `rt.ready` é o gate do sentinela; `rt.onFullComplete`
+// serializa entre processos; `rt.ready` ausente ⇒ `full` (auto-reparo: o estado
+// manifest-preenchido-sem-sentinela é terminal sem isso); `rt.onFullComplete`
 // arma o incremental. Nunca lança; degrada em indexer/sync fora do ar.
 formatCollectLine({ source, mode, trigger, indexer_ms, files, edges, removed, sync? })
 // Log de observabilidade (S6c): `collect source=… mode=… trigger=… indexer_ms=… files=…
@@ -372,7 +374,8 @@ default. Em `options`, o placeholder `{env:VAR}` resolve a env var citada
 | `inject.code_min_score` | `KILOCODE_GRAPH_INJECT_CODE_MIN_SCORE` | ausente (piso desligado; fora de `[0,1]`, `""` ou `"undefined"` ⇒ desligado). **Calibração:** o servidor já corta a perna vetorial em `VEC_MIN_SCORE = 0.65`, logo um piso menor só afeta chunks fulltext-only |
 | `code_index.enabled` | `KILOCODE_GRAPH_INDEX_ENABLED` | `false` |
 | `code_index.indexer_bin` | `KILOCODE_GRAPH_INDEXER_BIN` | `""` (vazio — sem coletor) |
-| `code_index.sync_timeout_ms` | `KILOCODE_GRAPH_INDEX_SYNC_TIMEOUT_MS` | `120000` |
+| `code_index.sync_timeout_ms` | `KILOCODE_GRAPH_INDEX_SYNC_TIMEOUT_MS` | `0` (sem teto — a ingestão inicial pode levar minutos por lote; defina um valor se o servidor puder pendurar) |
+| `code_index.job_idle_timeout_ms` | `KILOCODE_GRAPH_INDEX_JOB_IDLE_TIMEOUT_MS` | `300000` (teto de **silêncio** do indexer, rearmado a cada evento; `0` desliga) |
 | `code_index.load_ignores` | `KILOCODE_GRAPH_INDEX_LOAD_IGNORES` | `false` |
 | `ingest.enabled` | `KILOCODE_GRAPH_INGEST_ENABLED` | `false` |
 | `ingest.batch_size` | `KILOCODE_GRAPH_INGEST_BATCH_SIZE` | `60` (teto de mensagens **com conteúdo** por episódio) |

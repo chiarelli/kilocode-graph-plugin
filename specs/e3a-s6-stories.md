@@ -75,15 +75,19 @@ removidos **no incremental**; delta **por commit** (não-commitado fica fora).
   git **  não** esperar o CLI — sem isso o commit trava até o fim da indexação.
 - **Paridade de config com o boot (§7).**
 
-### 3. Gate do sentinela `.kilo/graph-ready`
+### 3. Fallback do sentinela `.kilo/graph-ready`
 
 - Como o CLI é o **único escritor** (§1b), o **boot invoca o CLI em `auto`**; ao
   concluir com sucesso, **o CLI escreve** `graph-ready`.
-- O CLI **só inicia um incremental** se `graph-ready` existir. Sem ele: exit 0 com
-  log `collect: aguardando sync inicial`. (O `full` do 1º uso não exige o
-  sentinela — ele é quem o cria.)
-- Fecha a corrida: commit durante o full inicial não dispara um segundo full
-  concorrente.
+- Se um incremental é decidido **sem** `graph-ready` (manifest preenchido,
+  sentinela perdido), o CLI **cai para `full`** — não aborta. O full reescreve o
+  manifest e rearma o sentinela no mesmo ciclo (auto-reparo).
+- Motivo: abortar é terminal. O trigger só devolve `full` com manifest vazio ou
+  HEAD não-ancestral; com manifest preenchido e sentinela perdido, o incremental
+  seria bloqueado para sempre, o sentinela nunca nasceria e o grafo congelaria em
+  silêncio (o skip acontecia antes do `writeFailure`, sem sinal no workspace).
+- A corrida original (commit durante o full inicial) continua coberta pela trava
+  cross-process (§3b): o 2º processo espera o lock e desiste com log.
 
 ### 3b. Trava cross-process + tmp por processo
 

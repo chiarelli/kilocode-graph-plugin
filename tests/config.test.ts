@@ -204,11 +204,32 @@ test("config_int_via_options: inteiro de options é aceito", () => {
   assert.equal(cfg.inject.max_memories, 7);
 });
 
-test("config_code_sync_timeout: default 120000 e env honrada", () => {
+test("config_code_sync_timeout: default 0 (sem teto) e env honrada", () => {
   clearEnv();
-  assert.equal(loadConfig().code_index.sync_timeout_ms, 120000);
+  assert.equal(
+    loadConfig().code_index.sync_timeout_ms,
+    0,
+    "abortar a ingestão inicial no meio descarta o lote inteiro",
+  );
   process.env.KILOCODE_GRAPH_INDEX_SYNC_TIMEOUT_MS = "5000";
   assert.equal(loadConfig().code_index.sync_timeout_ms, 5000);
+});
+
+test("config_code_job_idle_timeout: default 300000 e env honrada", () => {
+  clearEnv();
+  assert.equal(loadConfig().code_index.job_idle_timeout_ms, 300000);
+  process.env.KILOCODE_GRAPH_INDEX_JOB_IDLE_TIMEOUT_MS = "0";
+  assert.equal(
+    loadConfig().code_index.job_idle_timeout_ms,
+    0,
+    "0 desliga o teto de silêncio",
+  );
+});
+
+test("config_code_job_idle_timeout_via_options: kilo.jsonc vence o default", () => {
+  clearEnv();
+  const cfg = loadConfig({ code_index: { job_idle_timeout_ms: 900_000 } });
+  assert.equal(cfg.code_index.job_idle_timeout_ms, 900_000);
 });
 
 test("config_code_load_ignores: default false e env honrada", () => {

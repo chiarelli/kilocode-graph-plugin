@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { decideTrigger, shouldWaitForReady } from "../src/index/trigger.ts";
+import { decideTrigger, needsFullFallback } from "../src/index/trigger.ts";
 
 test("trigger_first_use: manifest vazio ⇒ full", () => {
   assert.deepEqual(decideTrigger({ files: [], last_git_head: null }), {
@@ -59,15 +59,17 @@ test("trigger_guard_first_use_no_query: manifest vazio ⇒ full sem consultar gi
   assert.equal(asked, false, "1º uso decide sem git");
 });
 
-test("trigger_ready_gate: incremental sem sentinela ⇒ aguarda", () => {
+test("trigger_ready_fallback: incremental sem sentinela ⇒ cai para full, não aborta", () => {
   assert.equal(
-    shouldWaitForReady({ mode: "incremental", gitRange: { from: "a", to: "HEAD" } }, false),
+    needsFullFallback({ mode: "incremental", gitRange: { from: "a", to: "HEAD" } }, false),
     true,
+    "sentinela ausente ⇒ auto-reparo via full",
   );
   assert.equal(
-    shouldWaitForReady({ mode: "incremental", gitRange: { from: "a", to: "HEAD" } }, true),
+    needsFullFallback({ mode: "incremental", gitRange: { from: "a", to: "HEAD" } }, true),
     false,
+    "sentinela presente ⇒ incremental normal",
   );
-  // O full do 1º uso NÃO é gated (é quem cria o sentinela).
-  assert.equal(shouldWaitForReady({ mode: "full" }, false), false);
+  // O full do 1º uso nunca precisa do fallback (é quem cria o sentinela).
+  assert.equal(needsFullFallback({ mode: "full" }, false), false);
 });

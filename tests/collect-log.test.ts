@@ -50,9 +50,9 @@ test("collect_line_skip_reason: sem sync ⇒ marca o motivo", () => {
     files: 0,
     edges: 0,
     removed: 0,
-    skip: "aguardando sync inicial",
+    skip: "sem chunks no range",
   });
-  assert.match(line, /sync=skipped reason=aguardando sync inicial/);
+  assert.match(line, /sync=skipped reason=sem chunks no range/);
   assert.ok(!line.includes("sync={"), "sem bloco de sync quando não houve");
 });
 

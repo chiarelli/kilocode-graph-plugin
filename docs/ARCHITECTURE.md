@@ -332,7 +332,7 @@ src/
 │   ├── collector.ts      # eventos → files[]/edges[] (agrupa por arquivo)
 │   ├── edges.ts          # import_edge/call_edge → to_file/to_symbol_id (alvo existe?)
 │   ├── manifest.ts       # estado por workspace → detecta removidos (chunks: []); tmp por PID
-│   ├── trigger.ts        # híbrido + guarda de ancestralidade + gate do sentinela
+│   ├── trigger.ts        # híbrido + guarda de ancestralidade + fallback do sentinela
 │   ├── git.ts            # ⬅ NOVO (E3a-S6) — porta de git (HEAD/ancestry/removidos/hooks dir)
 │   ├── lock.ts           # ⬅ NOVO (E3a-S6) — trava cross-process: flock(2) sob Bun + fallback O_EXCL sob Node
 │   └── install-hooks.ts  # ⬅ NOVO (E3a-S6) — instala hooks git (idempotente, sem core.hooksPath)
@@ -393,8 +393,13 @@ resolve o `--workspace` por `--show-toplevel`, cobrindo worktrees). Hooks:
 `post-commit`/`post-checkout`/`post-merge`/`post-rewrite` → CLI (destacado,
 fire-and-forget) → incremental → `/v1/code/sync`:
 
-- **Sentinela** `.kilo/graph-ready`: o incremental só roda depois do full inicial
-  (que o cria) — fecha a corrida de um commit durante o full.
+- **Sentinela** `.kilo/graph-ready`: sinal de **auto-reparo**, não portão. Se um
+  incremental é decidido sem o sentinela (manifest preenchido + sentinela
+  perdido), a coleta **cai para `full`**: o sync reescreve o manifest e rearma o
+  sentinela no mesmo ciclo. Abortar aqui era um estado terminal — o trigger nunca
+  mais devolvia `full` com manifest preenchido, então o grafo congelava em
+  silêncio. A corrida que o sentinela fechava (commit durante o full inicial)
+  continua coberta pela trava cross-process.
 - **Guarda de ancestralidade**: `git merge-base --is-ancestor <last> HEAD`; não
   ancestral (checkout para trás/rebase) ⇒ `full`.
 - **Removidos no incremental**: `git diff --no-renames --diff-filter=D` =
@@ -662,7 +667,8 @@ Nada hardcoded no script (FR-303). **JSON** + env vars, precedência:
   "code_index": {                         // E3a — o coletor
     "enabled": false,                     // ativado por flag, como hoje
     "indexer_bin": "",                    // caminho do rust_indexer (FR-306)
-    "sync_timeout_ms": 120000,            // KILOCODE_GRAPH_INDEX_SYNC_TIMEOUT_MS
+    "job_idle_timeout_ms": 300000,        // KILOCODE_GRAPH_INDEX_JOB_IDLE_TIMEOUT_MS — teto de SILÊNCIO (rearmado por evento)
+    "sync_timeout_ms": 0,                 // KILOCODE_GRAPH_INDEX_SYNC_TIMEOUT_MS — 0 = sem teto (ingestão inicial longa)
     "load_ignores": false,                // git ls-files --exclude-standard
     "backpressure": {                     // KILOCODE_GRAPH_INDEX_BACKPRESSURE (JSON)
       "max_queue_size": 500,              // fila que dispara `pause` (mín. 10)

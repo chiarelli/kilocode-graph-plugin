@@ -43,7 +43,11 @@ export interface MemtierClientOptions {
   recall_timeout_ms?: number;
   /** Timeout da busca de código (ms) — default 4000 (orçamento do hook). */
   search_timeout_ms?: number;
-  /** Timeout do sync de código (ms) — default 120000 (embedding é lento). */
+  /**
+   * Timeout do sync de código (ms) — default `0`: **sem teto**. Um lote grande
+   * pode levar minutos na geração de embeddings; o teto de 120 s abortava no
+   * meio e o lote era reenviado do zero. `0`/negativo ⇒ sem teto (`doFetch`).
+   */
   sync_timeout_ms?: number;
   /** Timeout do `/v1/ingest` (ms) — default 15000 (responde 202 imediato). */
   ingest_timeout_ms?: number;
@@ -57,7 +61,7 @@ const DEFAULT_TIMEOUT_MS = 2000;
 const DEFAULT_HEALTH_TIMEOUT_MS = 2000;
 const DEFAULT_RECALL_TIMEOUT_MS = 4000;
 const DEFAULT_SEARCH_TIMEOUT_MS = 4000;
-const DEFAULT_SYNC_TIMEOUT_MS = 120000;
+const DEFAULT_SYNC_TIMEOUT_MS = 0;
 const DEFAULT_INGEST_TIMEOUT_MS = 15000;
 
 /** Limites do `POST /v1/code/sync` (memtier `code.py`, NFR-09). */

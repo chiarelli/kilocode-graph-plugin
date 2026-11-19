@@ -104,7 +104,16 @@ export const DEFAULTS = {
   code_index: {
     enabled: false,
     indexer_bin: "",
-    sync_timeout_ms: 120000,
+    // Teto de SILÊNCIO do indexer (rearmado a cada evento). Um full de repo
+    // grande pode durar horas; o teto de 300 s FIXO de antes matava o job no
+    // meio e descartava o stream. `0` desliga.
+    job_idle_timeout_ms: 300_000,
+    // Sem teto por padrão (`0`): a ingestão inicial de um repositório grande
+    // gasta minutos por lote na geração de embeddings do servidor. O teto de
+    // 120 s abortava esse lote no meio (`FATAL collect sync: The operation timed
+    // out`) e o trabalho já feito era reenviado do zero no ciclo seguinte.
+    // Defina um valor > 0 se o servidor puder pendurar uma conexão para sempre.
+    sync_timeout_ms: 0,
     // Fonte de arquivos via git (`git ls-files --exclude-standard`), honrando o
     // ignore-stack completo. Default `false` (varre tudo). `true` exige git +
     // repositório: ausente ⇒ o indexer falha com `GIT_UNAVAILABLE` (sem fallback).
@@ -875,6 +884,14 @@ export function loadConfig(
         ),
         DEFAULTS.code_index.sync_timeout_ms,
       ),
+      job_idle_timeout_ms: resolveInt(
+        resolve(
+          "code_index.job_idle_timeout_ms",
+          "KILOCODE_GRAPH_INDEX_JOB_IDLE_TIMEOUT_MS",
+          String(DEFAULTS.code_index.job_idle_timeout_ms),
+        ),
+        DEFAULTS.code_index.job_idle_timeout_ms,
+      ),
       load_ignores: resolveBool(
         resolve(
           "code_index.load_ignores",
@@ -1030,6 +1047,7 @@ export function configStateFrom(config: Config): PluginOptions {
       enabled: config.code_index.enabled,
       indexer_bin: config.code_index.indexer_bin,
       sync_timeout_ms: config.code_index.sync_timeout_ms,
+      job_idle_timeout_ms: config.code_index.job_idle_timeout_ms,
       load_ignores: config.code_index.load_ignores,
       chunking: config.code_index.chunking,
       backpressure: config.code_index.backpressure,

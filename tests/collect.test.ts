@@ -596,6 +596,35 @@ test("collect_forwards_backpressure_and_cpu_guard: opções do operador vão ao 
   assert.equal((seen.cpuGuard as { enabled: boolean }).enabled, false);
 });
 
+test("collect_forwards_job_idle_timeout: teto de silêncio vai ao runner", async () => {
+  let seen: Record<string, unknown> = {};
+  const rt = runtime({
+    cfg: {
+      enabled: true,
+      indexer_bin: "/fake",
+      job_idle_timeout_ms: 900_000,
+    },
+    run: async (opts) => {
+      seen = opts as unknown as Record<string, unknown>;
+      return { events: [chunkEvent("src/a.rs", "a1")], skipped: false };
+    },
+  });
+  await collectCode(rt);
+  assert.equal(seen.jobTimeoutMs, 900_000);
+});
+
+test("collect_job_idle_timeout_absent: sem config ⇒ undefined (runner aplica default)", async () => {
+  let seen: Record<string, unknown> = {};
+  const rt = runtime({
+    run: async (opts) => {
+      seen = opts as unknown as Record<string, unknown>;
+      return { events: [chunkEvent("src/a.rs", "a1")], skipped: false };
+    },
+  });
+  await collectCode(rt);
+  assert.equal(seen.jobTimeoutMs, undefined);
+});
+
 test("collect_streams_to_spool: runner de produção usa onEvent (não events[])", async () => {
   let usedOnEvent = false;
   let retained = 0;

@@ -413,3 +413,83 @@ test("build_command_max_queue_bytes: backpressure leva o teto em bytes", () => {
   ) as { payload: { options: { backpressure: Record<string, unknown> } } };
   assert.equal(cmd.payload.options.backpressure.max_queue_bytes, 67108864);
 });
+
+// --- Teto do job: silêncio, não duração ------------------------------------
+
+test("runIndexer_idle_timeout: silêncio acima do teto ⇒ encerra com reason", async () => {
+  // Indexer que emite 1 chunk e depois fica mudo (nunca emite job_completed).
+  const dir = mkdtempSync(pjoin(tmpdir(), "idle-idx-"));
+  const bin = pjoin(dir, "idx.sh");
+  const chunk = JSON.stringify({ event: "chunk_emitted", payload: { file: "a.rs" } });
+  writeFileSync(bin, `#!/bin/sh\necho '${chunk}'\nsleep 30\nexit 0\n`);
+  chmodSync(bin, 0o755);
+  try {
+    const started = Date.now();
+    const result = await runIndexer({
+      bin,
+      repoRoot: "/tmp",
+      mode: "full",
+      jobTimeoutMs: 200,
+      cpuGuard: false,
+    });
+    const elapsed = Date.now() - started;
+    assert.match(result.reason ?? "", /silêncio/);
+    assert.equal(result.eventCount, 1, "o evento já lido é preservado");
+    assert.ok(elapsed < 5_000, `deve encerrar no teto de silêncio (${elapsed}ms)`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runIndexer_idle_rearmed: job longo que emite eventos não estoura o teto", async () => {
+  // 4 eventos com 150 ms entre eles = 600 ms de duração, com teto de 400 ms.
+  // Se o timer NÃO fosse rearmado, o job morreria no meio.
+  const dir = mkdtempSync(pjoin(tmpdir(), "idle-rearm-"));
+  const bin = pjoin(dir, "idx.sh");
+  const chunk = JSON.stringify({ event: "chunk_emitted", payload: { file: "a.rs" } });
+  writeFileSync(
+    bin,
+    `#!/bin/sh\n` +
+      `echo '${chunk}'\nsleep 0.15\n` +
+      `echo '${chunk}'\nsleep 0.15\n` +
+      `echo '${chunk}'\nsleep 0.15\n` +
+      `echo '${chunk}'\n` +
+      `echo '${JSON.stringify({ event: "job_completed", payload: {} })}'\nexit 0\n`,
+  );
+  chmodSync(bin, 0o755);
+  try {
+    const result = await runIndexer({
+      bin,
+      repoRoot: "/tmp",
+      mode: "full",
+      jobTimeoutMs: 400,
+      cpuGuard: false,
+    });
+    assert.equal(result.reason, undefined, "não deve haver timeout");
+    assert.equal(result.eventCount, 5, "4 chunks + job_completed");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runIndexer_idle_zero: teto 0 desliga o relógio de silêncio", async () => {
+  // Com `jobTimeoutMs: 0` nenhum timer é armado: um job que demora mais que o
+  // default (300 s) mas termina normalmente conclui sem `reason` de timeout.
+  const bin = fakeIndexer([
+    JSON.stringify({ event: "chunk_emitted", payload: { file: "a.rs" } }),
+    JSON.stringify({ event: "job_completed", payload: {} }),
+  ]);
+  try {
+    const result = await runIndexer({
+      bin,
+      repoRoot: "/tmp",
+      mode: "full",
+      jobTimeoutMs: 0,
+      cpuGuard: false,
+    });
+    assert.equal(result.reason, undefined);
+    assert.equal(result.eventCount, 2);
+  } finally {
+    rmSync(pjoin(bin, ".."), { recursive: true, force: true });
+  }
+});
