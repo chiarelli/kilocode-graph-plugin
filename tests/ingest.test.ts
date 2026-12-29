@@ -220,15 +220,19 @@ function tmpState(): { dir: string; statePath: string; cleanup: () => void } {
 
 /** Client stub que registra as chamadas de `ingest`. */
 function stubClient(
-  impl: (body: string, rt?: string) => Promise<{ job_id?: string; status?: string }>,
+  impl: (
+    body: string,
+    rt?: string,
+    saga?: string,
+  ) => Promise<{ job_id?: string; status?: string }>,
 ) {
-  const calls: Array<{ body: string; referenceTime?: string }> = [];
+  const calls: Array<{ body: string; referenceTime?: string; saga?: string }> = [];
   return {
     calls,
     client: {
-      ingest: async (body: string, referenceTime?: string) => {
-        calls.push({ body, referenceTime });
-        return impl(body, referenceTime);
+      ingest: async (body: string, referenceTime?: string, saga?: string) => {
+        calls.push({ body, referenceTime, saga });
+        return impl(body, referenceTime, saga);
       },
     },
   };
@@ -854,6 +858,7 @@ test("s7d_frontier_sends: 2 turnos, message.updated ⇒ envia o 1º turno e para
     // O corpo começa na âncora do turno (decisão 5).
     assert.match(calls[0]!.body, /^user: pedido 1/);
     assert.equal(calls[0]!.referenceTime, new Date(1002).toISOString());
+    assert.equal(calls[0]!.saga, "ses_a");
 
     const st = loadState(statePath);
     // O cursor para na última linha do 1º turno: o `user` do 2º sobrevive.
@@ -1476,7 +1481,7 @@ function stubFetch(
   };
 }
 
-test("client_ingest_ok: 202 ⇒ job_id; envia workspace/program/body/reference_time", async () => {
+test("client_ingest_ok: 202 ⇒ job_id; envia workspace/program/body/reference_time/saga", async () => {
   let seen: { url: string; body: unknown } | null = null;
   const client = new MemtierClient({
     url: "http://memtier:8400",
@@ -1486,7 +1491,7 @@ test("client_ingest_ok: 202 ⇒ job_id; envia workspace/program/body/reference_t
       seen = { url: String(input), body: JSON.parse(String(init?.body)) };
     }),
   });
-  const res = await client.ingest("user: oi", "2026-01-01T00:00:00.000Z");
+  const res = await client.ingest("user: oi", "2026-01-01T00:00:00.000Z", "ses_a");
   assert.equal(res.job_id, "j1");
   assert.equal(res.status, "queued");
   assert.equal(seen!.url, "http://memtier:8400/v1/ingest");
@@ -1495,6 +1500,7 @@ test("client_ingest_ok: 202 ⇒ job_id; envia workspace/program/body/reference_t
     program: "default",
     body: "user: oi",
     reference_time: "2026-01-01T00:00:00.000Z",
+    saga: "ses_a",
   });
 });
 

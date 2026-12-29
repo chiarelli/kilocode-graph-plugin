@@ -410,7 +410,7 @@ export async function ingestOnce(
     };
   }
 
-  const res = await rt.client.ingest(batch.body, batch.referenceTime);
+  const res = await rt.client.ingest(batch.body, batch.referenceTime, sessionId);
   // Só após o 202: hash (idempotência, com teto FIFO — L-2), auditoria (L-1) e
   // cursor avançam juntos, no mesmo write atômico. O 202 confirma o **ACEITE**,
   // não o processamento: `confirmed:false` é a incerteza auditável. Não se cria

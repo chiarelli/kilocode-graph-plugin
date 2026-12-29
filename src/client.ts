@@ -368,13 +368,15 @@ interface RecallResponse {
 /**
  * Corpo de `POST /v1/ingest` (E4). `body` é o texto do episódio (1..64KB no
  * memtier); `reference_time` é a data da **mensagem mais atual do lote**
- * (ISO-8601), nunca a do envio.
+ * (ISO-8601), nunca a do envio. `saga` é o `sessionID` do Kilo, quando
+ * disponível: escopa os episódios ingeridos a uma sessão.
  */
 interface IngestBody {
   workspace: string;
   program: string;
   body: string;
   reference_time?: string;
+  saga?: string;
 }
 
 /** Resposta de `POST /v1/ingest` (202 imediato — o worker processa à parte). */
@@ -646,12 +648,15 @@ export class MemtierClient {
   /**
    * `POST /v1/ingest` (E4-S1). Enfileira um episódio de memória (202 imediato;
    * o worker roda o `add_episode` à parte, NFR-03). `referenceTime` é a data da
-   * mensagem mais atual do lote (ISO-8601). Lança erro tipado no HTTP não-2xx —
-   * quem chama (a rotina) degrada e NÃO avança o cursor.
+   * mensagem mais atual do lote (ISO-8601). `saga` é o `sessionID` do Kilo
+   * quando disponível; vazio é omitido para não gerar saga inválida. Lança
+   * erro tipado no HTTP não-2xx — quem chama (a rotina) degrada e NÃO avança
+   * o cursor.
    */
   async ingest(
     body: string,
     referenceTime?: string,
+    saga?: string,
     signal?: AbortSignal,
   ): Promise<IngestResult> {
     const identity = this.resolveIdentity();
@@ -661,6 +666,7 @@ export class MemtierClient {
       body,
     };
     if (referenceTime) reqBody.reference_time = referenceTime;
+    if (saga?.trim()) reqBody.saga = saga.trim();
     return this.sendJson<IngestResult>(
       "POST",
       "/v1/ingest",

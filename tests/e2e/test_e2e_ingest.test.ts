@@ -13,6 +13,10 @@
  *   3. O hook `event` recebe um `message.updated` REAL — a rotina lê o banco e
  *      envia 1 lote. O **efeito do outro lado** não é o retorno local: é o
  *      marcador do episódio aparecendo no `/v1/recall` real (o worker processou).
+ *   4. Um caso dedicado intercepta o tráfego HTTP real via proxy local e exige
+ *      que o `POST /v1/ingest` recebido pelo destino contenha `saga` igual ao
+ *      `sessionID` do evento. Se a rota de episódios expuser saga, o teste também
+ *      resolve o episódio e exige saga/nome equivalente.
  *
  * Pré-requisito do bearer: `/v1/ingest` é rota PROTEGIDA (401 sem token) e o
  * token é escopado ao workspace/program. Usa `E2E_INGEST_TOKEN` (fallback
@@ -22,6 +26,7 @@
 
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -134,6 +139,81 @@ async function createKiloDb(
     );
   }
   db.close();
+}
+
+interface CapturedIngest {
+  url: string;
+  method: string;
+  body: Record<string, unknown>;
+}
+
+interface SagaProxy {
+  url: string;
+  captured: CapturedIngest[];
+  close: () => Promise<void>;
+}
+
+/**
+ * Proxy HTTP local REAL: recebe o request do plugin e encaminha para o memtier
+ * destino. A captura é feita no corpo JSON antes do forward; a resposta volta
+ * sem alteração.
+ */
+async function startSagaProxy(targetUrl: string): Promise<SagaProxy> {
+  const captured: CapturedIngest[] = [];
+  const target = new URL(targetUrl);
+  const server: Server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk as Uint8Array));
+    const raw = Buffer.concat(chunks).toString("utf8");
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      parsed = {};
+    }
+    const path = req.url ?? "/";
+    if (path === "/v1/ingest") {
+      captured.push({ url: path, method: req.method ?? "", body: parsed });
+    }
+    try {
+      const upstream = await fetch(new URL(path, target), {
+        method: req.method,
+        headers: req.headers as Record<string, string>,
+        body: req.method === "GET" || req.method === "HEAD" ? undefined : raw || undefined,
+      });
+      res.writeHead(upstream.status, {
+        "Content-Type": upstream.headers.get("content-type") ?? "application/json",
+      });
+      res.end(await upstream.text());
+    } catch (err) {
+      res.writeHead(502, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ detail: `saga proxy upstream failed: ${String(err)}` }));
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === "object", "proxy sem endereço");
+  return {
+    url: `http://127.0.0.1:${(address as { port: number }).port}`,
+    captured,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+async function postJson(
+  url: string,
+  path: string,
+  token: string,
+  body: Record<string, unknown>,
+): Promise<{ status: number; json: Record<string, unknown> }> {
+  const res = await fetch(`${url}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  return { status: res.status, json };
 }
 
 /** Poll do `/v1/recall` real até o marcador aparecer (efeito do outro lado). */
@@ -726,6 +806,108 @@ test(
       );
     } finally {
       await hooks.dispose?.();
+      delete process.env.KILO_DB;
+      rmSync(base, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "e2e: saga chega ao memtier com o sessionID correto da sessão",
+  { skip: !E2E },
+  async () => {
+    assert.ok(TOKEN, "E2E_INGEST_TOKEN (ou E2E_TOKEN) é obrigatório em E2E=1");
+    const base = mkdtempSync(join(tmpdir(), "graph-e2e-saga-"));
+    const dir = join(base, WS);
+    const kiloDir = join(dir, ".kilo");
+    mkdirSync(kiloDir, { recursive: true });
+    const dbPath = join(kiloDir, "kilo.db");
+    const tokenFile = join(kiloDir, "graph-key.json");
+    writeFileSync(tokenFile, JSON.stringify({ token: TOKEN, workspace: WS, program: PROGRAM }));
+    const sessionId = `ses_e2e_saga_${Date.now().toString(36)}`;
+    const otherSessionId = `ses_e2e_other_${Date.now().toString(36)}`;
+    const marker = `SAGA_${Date.now().toString(36)}`;
+    const proxy = await startSagaProxy(MEMTIER_URL);
+    process.env.KILO_DB = dbPath;
+    await createKiloDb(dbPath, sessionId, marker, 3);
+
+    let hooks: Awaited<ReturnType<typeof pluginModule.server>> | null = null;
+    try {
+      hooks = await pluginModule.server(
+        { project: { worktree: dir }, client: runtimeClient(kiloDir) },
+        {
+          daemon: { url: proxy.url, token_file: tokenFile, program: PROGRAM, workspace: WS, health_timeout_ms: 3000 },
+          ingest: { enabled: true, batch_size: BATCH },
+          debug: true,
+        },
+      );
+
+      await (hooks.event as NonNullable<typeof hooks.event>)({
+        event: { type: "session.idle", properties: { sessionID: sessionId } },
+      } as never);
+
+      const statePath = join(dir, INGEST_STATE_REL_PATH);
+      const deadline = Date.now() + 20000;
+      while (proxy.captured.length === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.equal(proxy.captured.length, 1, "exatamente um POST /v1/ingest deve ser capturado");
+      const sent = proxy.captured[0]!;
+      assert.equal(sent.method, "POST");
+      assert.equal(sent.url, "/v1/ingest");
+      assert.equal(sent.body.workspace, WS);
+      assert.equal(sent.body.program, PROGRAM);
+      assert.ok(String(sent.body.body ?? "").includes("user:"), "corpo do episódio deve conter user");
+      assert.equal(sent.body.saga, sessionId, "`saga` deve ser o sessionID do evento");
+      assert.notEqual(sent.body.saga, otherSessionId);
+
+      // Efeito local coerente: esta sessão foi a ingerida.
+      let st = loadState(statePath);
+      const stateDeadline = Date.now() + 20000;
+      while (!st.sessions[sessionId] && Date.now() < stateDeadline) {
+        await new Promise((r) => setTimeout(r, 100));
+        st = loadState(statePath);
+      }
+      assert.ok(st.sessions[sessionId], "cursor deve ser persistido para a sessão do saga");
+      assert.equal(st.sessions[otherSessionId], undefined);
+
+      // Efeito no memtier: o marcador aparece no recall real. Se a rota de
+      // episódios expuser saga (campo direto ou nome equivalente), exige o
+      // mesmo sessionId; se não expuser, o teste não inventa contrato.
+      assert.ok(await waitForFact(marker), "episódio do saga deve aparecer no grafo");
+      const client = new MemtierClient({ url: MEMTIER_URL, workspace: WS, program: PROGRAM, token: TOKEN });
+      const recall = await client.recall(marker, { limit: 10 });
+      const episodeIds = [
+        ...new Set(recall.facts.flatMap((f) => (f.episodes ?? []).filter(Boolean))),
+      ].slice(0, 5);
+      assert.ok(episodeIds.length > 0, "recall deve trazer episode uuids");
+      for (let i = 0; i < episodeIds.length; i += 5) {
+        const batch = episodeIds.slice(i, i + 5);
+        const resolved = await postJson(MEMTIER_URL, "/v1/memory/episodes", TOKEN, {
+          workspace: WS,
+          program: PROGRAM,
+          uuids: batch,
+        });
+        assert.equal(resolved.status, 200);
+        assert.equal(resolved.json.resolved, batch.length);
+        const episodes = (resolved.json.episodes as Array<Record<string, unknown>> | undefined) ?? [];
+        assert.equal(episodes.length, batch.length);
+        const withMarker = episodes.filter((episode) => String(episode.content ?? "").includes(marker));
+        assert.ok(withMarker.length >= 1, "pelo menos um episódio resolvido deve conter o marcador");
+        for (const episode of withMarker) {
+          const sagaField = episode.saga ?? episode.saga_name ?? episode.sagaName;
+          if (typeof sagaField === "string" && sagaField) {
+            assert.equal(sagaField, sessionId);
+          }
+          // `name` é nome do EPISÓDIO (`ep-<job8>` por default no memtier), não
+          // saga. Não confundir os dois campos.
+          const name = typeof episode.name === "string" ? episode.name : "";
+          assert.ok(name.startsWith("ep-") || name === sessionId || name.includes(sessionId), `nome de episódio inesperado: ${name}`);
+        }
+      }
+    } finally {
+      await hooks?.dispose?.();
+      await proxy.close();
       delete process.env.KILO_DB;
       rmSync(base, { recursive: true, force: true });
     }
